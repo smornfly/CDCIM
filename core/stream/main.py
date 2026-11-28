@@ -26,6 +26,7 @@ P4 骨架的已知简化（详见《CDCIM-P4-DD-01》§5）：TAG 值 ``room_id`
 from __future__ import annotations
 
 import sys
+from collections import deque
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -57,6 +58,15 @@ SERVICE = "stream-compute"
 #: 契约 §7.2：3 次重试、1/2/4 s、+20% 抖动，总时长 ≤ 8 s
 RETRY_DELAYS_S = (1.0, 2.0, 4.0)
 RETRY_JITTER = 0.2
+
+#: 单条 SQL 内最多拼多少张子表。TDengine 支持「一次 INSERT 写多表」，
+#: 而 500 行若逐表各发一条 SQL 就是 500 次 HTTP 往返（每次 2~5 ms），
+#: 吞吐会被锁在 200~300 行/秒，撑不住补传的 480 行/秒。
+WRITE_SQL_MAX_TABLES = 100
+#: 明细写失败连续多少轮后放弃该批（先落 DLQ 再提交位点）。
+#: 原实现「一次失败即 DLQ + 提交」，TDengine 抖动一下就整批静默丢失；
+#: 改为先回退位点重读同一批（同 ts 覆盖，幂等），连续失败才认输。
+WRITE_FAILURES_BEFORE_DLQ = 5
 
 #: E14 / E15 的存储编码（与 DB §4.1 ``quality TINYINT`` / ``ts_source TINYINT`` 一致）
 QUALITY_CODES = {"good": 0, "uncertain": 1, "bad": 2, "stale": 3}
@@ -135,29 +145,32 @@ class TDengineWriter:
         self._known_subtables.add(point_id)
 
     def insert_samples(self, rows: list[TelemetrySample], tags_by_device: dict[int, DeviceTags]) -> int:
-        """按测点分组，一个测点一条多行 INSERT（同一子表的多行合并，减少写放大）。"""
+        """按测点分组后合并成「一条 INSERT 写多表」，把 N 次 HTTP 往返压到 N/100。"""
         by_point: dict[int, list[TelemetrySample]] = {}
         for sample in rows:
             by_point.setdefault(sample.point_id, []).append(sample)
 
         db = self._settings.tdengine_database
-        written = 0
+        # 「一测点一子句」拼进同一条 INSERT（TDengine 多表写法）：
+        #   INSERT INTO t1 USING st TAGS(..) VALUES (..),(..)  t2 USING st TAGS(..) VALUES (..)
+        # 子表不存在时由该语句自动创建，热路径因此不再单独 CREATE（省一半往返）。
+        parts: list[str] = []
         for point_id, samples in by_point.items():
             tags = tags_by_device.get(samples[0].device_id) or DeviceTags(samples[0].device_id)
-            self.ensure_subtable(tags, point_id)
             values = ",".join(_sample_values(s) for s in samples)
-            self._execute(
-                f"INSERT INTO {db}.m_{point_id} USING {db}.st_metric TAGS ({tags.as_sql()}) VALUES {values}"
+            parts.append(
+                f"{db}.m_{point_id} USING {db}.st_metric TAGS ({tags.as_sql()}) VALUES {values}"
             )
-            written += len(samples)
-        return written
+        for group in _chunks(parts, WRITE_SQL_MAX_TABLES):
+            self._execute("INSERT INTO " + " ".join(group))
+        return len(rows)
 
     def insert_windows(self, results: list[WindowResult]) -> int:
         """写 1 min 降采样表。``ts`` 取窗口起点（左闭），与查询侧 ``bucket`` 对齐。"""
         if not results:
             return 0
         db = self._settings.tdengine_downsample_db
-        written = 0
+        parts: list[str] = []
         for result in results:
             agg = result.agg
             tags = f"{result.device_id}, 0, 'unknown', 'unknown'"
@@ -168,11 +181,17 @@ class TDengineWriter:
                 f"{agg.sample_count}, {agg.valid_count}, {agg.quality_flag}, "
                 f"{self._settings.agg_version})"
             )
-            self._execute(
-                f"INSERT INTO {db}.m_{result.point_id} USING {db}.st_metric_1m TAGS ({tags}) VALUES {values}"
+            parts.append(
+                f"{db}.m_{result.point_id} USING {db}.st_metric_1m TAGS ({tags}) VALUES {values}"
             )
-            written += 1
-        return written
+        for group in _chunks(parts, WRITE_SQL_MAX_TABLES):
+            self._execute("INSERT INTO " + " ".join(group))
+        return len(results)
+
+
+def _chunks(items: list[str], size: int) -> list[list[str]]:
+    """把「表子句」切成若干组，控制单条 SQL 的长度。"""
+    return [items[i:i + size] for i in range(0, len(items), size)]
 
 
 def _num(value: float | None) -> str:
@@ -217,6 +236,11 @@ class StreamWorker:
         self._consumer: AIOKafkaConsumer | None = None
         self._producer: AIOKafkaProducer | None = None
         self._stop = asyncio.Event()
+        # 一次 getmany 可能超量返回；超出的样本必须留到下一轮写，
+        # 不能像原先那样 `batch[:max_rows]` 截断——那些位点下面会一起提交，等于静默丢数据。
+        self._pending: deque[TelemetrySample] = deque()
+        #: 明细写连续失败次数，达到阈值才放弃该批（见 _on_write_failure）
+        self._write_failures = 0
         self.counters: dict[str, int] = {
             "consumed": 0,
             "written": 0,
@@ -293,9 +317,14 @@ class StreamWorker:
     async def _collect_batch(self) -> list[TelemetrySample]:
         """攒批：500 条或 200 ms，先到者触发（契约 §6、数据架构 §3.5）。"""
         assert self._consumer is not None
+        max_rows = self._settings.write_batch_max_rows
         batch: list[TelemetrySample] = []
+        # 上一轮超量取出的样本优先写，保证顺序与「不丢」同时成立
+        while self._pending and len(batch) < max_rows:
+            batch.append(self._pending.popleft())
+
         deadline = time.monotonic() + self._settings.write_batch_max_delay_ms / 1000
-        while len(batch) < self._settings.write_batch_max_rows:
+        while len(batch) < max_rows:
             remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
             records = await self._consumer.getmany(
                 timeout_ms=min(remaining_ms, self._settings.consumer_poll_timeout_ms),
@@ -304,11 +333,15 @@ class StreamWorker:
             for messages in records.values():
                 for message in messages:
                     sample = self._decode(message.value)
-                    if sample is not None:
+                    if sample is None:
+                        continue
+                    if len(batch) < max_rows:
                         batch.append(sample)
+                    else:
+                        self._pending.append(sample)   # 不截断，留到下一轮
             if batch and time.monotonic() >= deadline:
                 break
-        return batch[: self._settings.write_batch_max_rows]
+        return batch
 
     def _decode(self, payload: bytes) -> TelemetrySample | None:
         """反序列化失败属不可重试错误（契约 §7.1）：计 DLQ 并跳过，绝不阻塞分区。"""
@@ -329,10 +362,9 @@ class StreamWorker:
             "insert_samples", lambda: self._writer.insert_samples(batch, tags_by_device)
         )
         if written is None:
-            await self._to_dlq(batch, error_class="downstream_unavailable")
-            await self._commit()
+            await self._on_write_failure(batch)
             return
-
+        self._write_failures = 0
         self.counters["written"] += written
         windows = self._windows.ingest_many(batch)
         closed = await self._with_retry(
@@ -345,6 +377,39 @@ class StreamWorker:
             self.counters["windows_closed"] += len(windows)
             self.counters["window_rows"] += closed
         await self._commit()
+
+    async def _on_write_failure(self, batch: list[TelemetrySample]) -> None:
+        """写库失败：先回退位点重读同一批，连续失败才落 DLQ 并提交。
+
+        原实现一次失败就 `DLQ + commit`，等于把整批样本标记成「已处理」——
+        TDengine 抖动几秒，数据就静默消失，而这在 30 min 补传里几乎必然发生。
+        回退重读的代价只是重复写入同 `ts`（TDengine 按主键覆盖，天然幂等）。
+        """
+        assert self._consumer is not None
+        self._write_failures += 1
+        if self._write_failures >= WRITE_FAILURES_BEFORE_DLQ:
+            await self._to_dlq(batch, error_class="downstream_unavailable")
+            await self._commit()
+            log.error(
+                "batch_to_dlq",
+                msg="write failed repeatedly, batch parked in DLQ and offset committed",
+                rows=len(batch),
+                failures=self._write_failures,
+            )
+            self._write_failures = 0
+            return
+
+        # 待写队列里是本批之后才取出的样本，回退后会重新读到，先清掉避免重复
+        self._pending.clear()
+        try:
+            await self._consumer.seek_to_committed()
+        except Exception as exc:  # noqa: BLE001 - 回退失败则退回「落 DLQ + 提交」保底
+            log.error("seek_back_failed", msg=str(exc)[:200])
+            await self._to_dlq(batch, error_class="downstream_unavailable")
+            await self._commit()
+            self._write_failures = 0
+            return
+        await asyncio.sleep(min(5.0, 0.5 * self._write_failures))
 
     async def _with_retry(self, operation: str, call: Callable[[], int]) -> int | None:
         """3 次退避重试，总时长 ≤ 8 s；仍失败返回 None（由调用方落 DLQ）。"""
