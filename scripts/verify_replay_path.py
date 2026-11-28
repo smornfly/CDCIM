@@ -78,7 +78,9 @@ def wait_port(host: str, port: int, timeout: float) -> bool:
 def main(argv: list[str] | None = None) -> int:
     start_log("verify-replay-path")
     parser = argparse.ArgumentParser(description="补传路径验证（collector 缓冲 → telemetry.replay）")
-    parser.add_argument("--outage-seconds", type=float, default=25.0, help="总线断开时长，默认 25 s")
+    parser.add_argument("--outage-seconds", type=float, default=120.0,
+                        help="总线断开时长，默认 120 s。必须大于 producer 的 request_timeout_ms(40 s)，"
+                             "否则客户端内部缓冲会吸收断连，SQLite 落盘路径根本不触发")
     parser.add_argument("--points", type=int, default=20, help="模拟器测点数，默认 20")
     parser.add_argument("--devices", type=int, default=2, help="模拟器设备数，默认 2")
     parser.add_argument("--wait", type=float, default=120.0, help="恢复后等待补传落库的秒数，默认 120")
@@ -134,14 +136,40 @@ def main(argv: list[str] | None = None) -> int:
         print("  broker 已停：collector 无法写 Kafka，样本应转入 SQLite 缓冲")
 
         print("\n== 3 断连期间发数 ==")
+        mqtt_user = read_env("MQTT_USER")
+        mqtt_password = read_env("MQTT_PASSWORD")
+        if not mqtt_user or not mqtt_password:
+            print("[FAIL] deploy/.env 缺少 MQTT_USER / MQTT_PASSWORD，模拟器将无法通过 mosquitto 认证"
+                  "（allow_anonymous false：TCP 能连上但收不到 CONNACK）。", file=sys.stderr)
+            return 2
         command = [
             args.python, str(SIMULATOR),
             "--devices", str(args.devices), "--points", str(args.points),
             "--duration", str(int(args.outage_seconds)), "--seed", "17",
+            "--username", mqtt_user, "--password", mqtt_password,
         ]
-        print("  执行：" + " ".join(command))
-        subprocess.run(command, timeout=args.outage_seconds + 90)
+        print("  执行：" + " ".join(command[:-2]) + " --username *** --password ***")
+        sim = subprocess.run(command, timeout=args.outage_seconds + 120)
+        if sim.returncode != 0:
+            print(f"[FAIL] 模拟器退出码 {sim.returncode}，断连期间没有发出去数据，本脚本无法继续。",
+                  file=sys.stderr)
+            print("       常见原因：MQTT 凭据不对（CONNACK 超时）、缺 paho-mqtt（用仓库 .venv 的 python）。",
+                  file=sys.stderr)
+            return 2
         outage_end = int(time.time() * 1000)
+
+        # 断连时间不够长时，producer 会把这些消息留在内存缓冲里、恢复后直接补发到
+        # telemetry.raw，SQLite 落盘路径根本不触发。此时脚本会得到「零补传」，
+        # 但那是**测试没压到**，不是链路坏了——先看证据再决定要不要重启。
+        clog = docker("logs", "--tail", "400", "cdcim-collector", check=False)
+        ctext = (clog.stdout or "") + (clog.stderr or "")
+        if "kafka_send_failed" in ctext:
+            print("  证据：collector 已出现 kafka_send_failed，样本应已转入 SQLite 缓冲")
+        else:
+            print("  [WARN] 采集器日志里没有 kafka_send_failed —— 断连可能被客户端内存缓冲吸收了",
+                  file=sys.stderr)
+            print(f"         本次断连 {args.outage_seconds:.0f}s；producer 的 request_timeout_ms 默认 40 s，"
+                  "断连短于它就不会落盘。可加大 --outage-seconds 后重跑。", file=sys.stderr)
 
         print(f"\n== 4 启 broker 并等就绪 ==")
         docker("start", args.broker)
