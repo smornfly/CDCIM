@@ -148,8 +148,18 @@ def main(argv: list[str] | None = None) -> int:
             "--duration", str(int(args.outage_seconds)), "--seed", "17",
             "--username", mqtt_user, "--password", mqtt_password,
         ]
-        print("  执行：" + " ".join(command[:-2]) + " --username *** --password ***")
-        sim = subprocess.run(command, timeout=args.outage_seconds + 120)
+        # 末尾 4 项是 --username/--password 及其取值，打印时打码
+        print("  执行：" + " ".join(command[:-4]) + " --username *** --password ***")
+        # 子进程的 stdout 是原始终端 FD，不会经过 _logfile 的 tee，
+        # 所以这里显式捕获再回灌——否则日志里看不到模拟器的 [summary]，
+        # 也就没法回答「发了多少条、入库多少条」这个最关键的总账问题。
+        sim = subprocess.run(command, timeout=args.outage_seconds + 120,
+                             capture_output=True, text=True)
+        for line in (sim.stdout or "").splitlines():
+            print(f"  [模拟器] {line}")
+        if sim.stderr:
+            for line in sim.stderr.splitlines():
+                print(f"  [模拟器!] {line}", file=sys.stderr)
         if sim.returncode != 0:
             print(f"[FAIL] 模拟器退出码 {sim.returncode}，断连期间没有发出去数据，本脚本无法继续。",
                   file=sys.stderr)
