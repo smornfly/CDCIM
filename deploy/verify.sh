@@ -1,24 +1,69 @@
 #!/usr/bin/env bash
 # CDCIM P4 一键验证（在 WSL / Ubuntu 24.04 中执行）
-#   bash deploy/verify.sh quick         # 只验启动 + 健康 + 冒烟（约 2~3 分钟）
-#   bash deploy/verify.sh full 60       # 再做断网补传，60 秒断链冒烟（不是 30 min 验收）
-#   bash deploy/verify.sh full 1800     # 正式补传验收（约 35 分钟）
+#   bash deploy/verify.sh quick            # 只验启动 + 健康 + 冒烟（约 2~3 分钟）
+#   bash deploy/verify.sh full 60          # 再做断网补传，60 秒断链冒烟（不是 30 min 验收）
+#   bash deploy/verify.sh full 300 200     # 中等规模探吞吐：断链 300 s，200 测点
+#   bash deploy/verify.sh full 1800        # 正式补传验收（默认 2000 测点，墙钟约 40 min）
+#
+# 日志：全部输出自动落到 deploy/logs/verify-<时间戳>.log，并刷新同目录的 verify-latest.log。
+#      终端不必加 tee / tail —— 事后直接读 verify-latest.log 即可；换目录用 CDCIM_LOG_DIR。
+#      末尾会写一行 [SUMMARY] mode=… health=… smoke=… backfill=…（退出码），便于机器判读。
 set -Eeuo pipefail
 
 MODE="${1:-quick}"
 DROP_SECONDS="${2:-60}"
+POINTS="${3:-}"          # 留空则由 verify_backfill.py 用默认值（2000，容量口径）
 cd "$(dirname "$0")"
 
-LOG="verify-$(date +%Y%m%d-%H%M%S).log"
+# ---------- 日志：固定落盘，事后直接读文件，不必从终端拷贝 ----------
+# 每次运行写 deploy/logs/verify-<时间戳>.log，同时刷新 verify-latest.log。
+# 换目录：CDCIM_LOG_DIR=/abs/path bash deploy/verify.sh ...
+LOG_DIR="${CDCIM_LOG_DIR:-logs}"
+mkdir -p "$LOG_DIR"
+# 转成绝对路径：脚本后面会 cd 到仓库根，相对路径在收尾时就指错地方了
+LOG_DIR="$(cd "$LOG_DIR" && pwd)"
+LOG="$LOG_DIR/verify-$(date +%Y%m%d-%H%M%S).log"
+
+exec 3>&1 4>&2                      # 备份原 stdout/stderr，供收尾时输出提示
 exec > >(tee -a "$LOG") 2>&1
+TEE_PID=$!
+
+HC="skip"; SM="skip"; BF="skip"    # 三个判据的退出码，供收尾时汇总
+
+finish_log() {
+  # 先把摘要写进日志（此时 stdout 仍接着 tee），再断开 tee，避免摘要缺失
+  printf '\n[SUMMARY] mode=%s health=%s smoke=%s backfill=%s\n' "$MODE" "$HC" "$SM" "$BF"
+  printf '[SUMMARY] log=%s\n' "$LOG"
+  exec 1>&3 2>&4                    # 断开 tee，避免下面的提示被写进日志
+  wait "$TEE_PID" 2>/dev/null || true   # 等 tee 落盘完再复制，否则 latest 会截尾
+  # /mnt/e 是 drvfs，默认不支持软链接，直接复制一份固定名
+  cp -f "$LOG" "$LOG_DIR/verify-latest.log" 2>/dev/null || true
+  ls -1t "$LOG_DIR"/verify-2*.log 2>/dev/null | tail -n +16 | xargs -r rm -f 2>/dev/null || true
+  printf '\n[日志] %s\n' "$LOG"
+  printf '[日志] %s（固定名，直接读这一份即可）\n' "$LOG_DIR/verify-latest.log"
+}
+trap finish_log EXIT
 
 step() { printf '\n===== %s =====\n' "$1"; }
 fail() { printf '[FAIL] %s\n' "$1" >&2; exit 1; }
 
 step 0 "环境检查"
-for cmd in docker python3; do
-  command -v "$cmd" >/dev/null 2>&1 || fail "缺少 $cmd，请先安装（python3：apt install python3；Docker 参考官方文档）"
-done
+command -v docker >/dev/null 2>&1 || fail "缺少 docker，请先安装（参考官方文档或 Docker Desktop 集成）"
+
+# 解释器统一：优先仓库根的 .venv（模拟器要 paho-mqtt，系统 python3 通常没装）。
+# 不做这一步的后果是"换个没激活 venv 的终端跑，check_stack 全绿、冒烟报缺 paho-mqtt"，
+# 失败点离真因很远。这里显式选定并自检，失败信息直接给出修法。
+REPO_DIR="$(cd .. && pwd)"
+if [ -x "$REPO_DIR/.venv/bin/python3" ]; then
+  PY="$REPO_DIR/.venv/bin/python3"
+  printf '[OK] 解释器：仓库虚拟环境 .venv\n'
+else
+  PY="$(command -v python3 || true)"
+  [ -n "$PY" ] || fail "找不到 python3：apt install python3，或在仓库根建 .venv"
+  printf '[WARN] 未找到 .venv，使用系统 python3（%s）\n' "$PY"
+fi
+"$PY" -c "import paho.mqtt.client" 2>/dev/null || fail \
+  "当前解释器缺 paho-mqtt，模拟器无法发布报文。修法：① cd $REPO_DIR && python3 -m venv .venv && .venv/bin/pip install -r tools/simulator/requirements.txt；或 ② 直接 pip install paho-mqtt"
 docker info >/dev/null 2>&1 || fail "Docker daemon 未运行：sudo service docker start 或打开 Docker Desktop 集成"
 docker compose version || fail "需要 Docker Compose v2（docker compose，不是 docker-compose）"
 printf '[OK] %s\n' "$(docker --version)"
@@ -64,13 +109,94 @@ if docker compose --env-file .env ps --format '{{.Service}} {{.Status}}' | grep 
 fi
 printf '[OK] 容器全部就绪\n'
 
+# nginx.conf 是挂载文件，改内容不会触发容器重建，必须显式 reload 才生效；
+# 不 reload 时新增的 /readyz 转发仍是旧配置，问题会被误判成"API 挂了"。
+printf '==> 校验并重载反向代理配置\n'
+docker compose --env-file .env exec -T nginx nginx -t 2>&1 | sed 's/^/    /' \
+  || fail 'nginx 配置语法错误：看上面 nginx -t 的报错行'
+docker compose --env-file .env exec -T nginx nginx -s reload 2>&1 | sed 's/^/    /' || true
+printf '[OK] 反向代理已重载\n'
+
 step 5 "初始化 topic 与时序库"
 printf '==> 初始化 Redpanda 主题（13 个）\n'
 docker compose exec -T broker sh -s < redpanda/bootstrap.sh
 printf '==> 初始化 TDengine 4 库与超级表\n'
-# taos 3.3 CLI 在 stdin 非 TTY 时只打印横幅不执行 SQL，必须用 -s 显式传入。
-SQL_BODY="$(cat initdb/02-tdengine.sql)"
-docker exec cdcim-tsdb taos -s "$SQL_BODY"
+TD_PASSWORD="$(grep -E '^TDENGINE_PASSWORD=' .env | head -1 | cut -d= -f2)"
+TD_REST_PORT="$(grep -E '^PORT_TDENGINE_REST=' .env | head -1 | cut -d= -f2)"
+TD_REST_PORT="${TD_REST_PORT:-6041}"
+
+# tsdb 的 SQL 入口：root 口令被 ALTER 过之后，不带 -p 的 CLI 会认证失败。
+# 先试默认连接，失败再带 .env 口令重试，保证本脚本在"首次运行"和"之后每次运行"都成立。
+ts_exec() {
+  local sql="$1" out
+  out="$(docker exec cdcim-tsdb taos -h cdcim-tsdb -s "$sql" 2>&1 || true)"
+  # 输出为空或含认证失败特征，都退回带口令的连接（口令格式不同版本措辞不同，故按特征匹配）
+  if [ -z "$out" ] || printf '%s' "$out" \
+       | grep -qiE 'authentication failure|invalid password|failed to connect|unable to establish'; then
+    docker exec cdcim-tsdb taos -h cdcim-tsdb -u root -p"${TD_PASSWORD}" -s "$sql" 2>&1 || true
+  else
+    printf '%s\n' "$out"
+  fi
+}
+
+# taos 3.3 CLI 在 stdin 非 TTY 时只打印横幅不执行 SQL，必须用 -s 显式传入；
+# 但把整份多行 SQL 灌给单个 -s 时，注释里的分号会被当成语句边界，日志里出现
+# 一串 "Incomplete SQL statement"。故先拆成单条语句（去行注释）再逐条执行，
+# 并且逐条检查 "DB error" —— docker exec 的退出码对 SQL 报错恒为 0，不看输出等于没验。
+STMT_FILE="$(mktemp)"
+"$PY" - "$STMT_FILE" <<'PY'
+import re
+import sys
+
+raw = open("initdb/02-tdengine.sql", encoding="utf-8").read()
+body = "\n".join(line.split("--", 1)[0] for line in raw.splitlines())
+statements = [re.sub(r"\s+", " ", s).strip() for s in body.split(";")]
+with open(sys.argv[1], "w", encoding="utf-8") as handle:
+    for statement in statements:
+        if statement:
+            handle.write(statement + "\n")
+PY
+while IFS= read -r stmt; do
+  OUT="$(ts_exec "$stmt")"
+  if printf '%s' "$OUT" | grep -q 'DB error'; then
+    printf '%s\n' "$OUT"
+    fail "TDengine 初始化语句执行失败：${stmt:0:120}"
+  fi
+done < "$STMT_FILE"
+rm -f "$STMT_FILE"
+# 4 库 4 超级表逐个点名核对：只数 "Create OK" 会被跳过的语句骗过去
+for db in dcim dcim_1m dcim_5m dcim_1h; do
+  ts_exec "SHOW ${db}.stables" | grep -q 'st_metric' \
+    || fail "${db} 缺超级表 st_metric*：初始化 SQL 未完整执行"
+done
+printf '[OK] 4 库与 4 张超级表齐全\n'
+
+# root 口令必须与 .env 对齐：stream/api 走 REST（6041）口令认证，而 CLI 走本地 socket
+# 不看口令——两者不一致时容器全绿、库里一行数据都没有、查询接口 503，是最难定位的一类假健康。
+printf '==> 同步 root 口令到 .env 取值\n'
+# 输出不吞掉：口令格式不合规（字符类别不足）时，只有这一行能看出原因。
+ts_exec "ALTER USER root PASS '${TD_PASSWORD}'" | sed 's/^/    /'
+TD_PASSWORD="$TD_PASSWORD" TD_REST_PORT="$TD_REST_PORT" "$PY" - <<'PY' || fail "TDengine REST 认证未通过（见上方 ALTER 输出）：口令格式不合规或库内 root 口令与 .env 不一致，stream/api 会全部 503"
+import base64, json, os, sys, urllib.request
+
+password = os.environ["TD_PASSWORD"]
+port = os.environ["TD_REST_PORT"]
+auth = "Basic " + base64.b64encode(f"root:{password}".encode()).decode()
+request = urllib.request.Request(
+    f"http://127.0.0.1:{port}/rest/sql",
+    data=b"SELECT server_version()",
+    headers={"Authorization": auth},
+)
+try:
+    body = json.load(urllib.request.urlopen(request, timeout=5))
+except Exception as exc:  # noqa: BLE001 - 只关心"通不通"，异常类型不重要
+    print(f"[FAIL] REST 请求异常：{type(exc).__name__}")
+    sys.exit(1)
+if body.get("code") != 0:
+    print(f"[FAIL] REST 返回 {body.get('code')}: {body.get('desc')}")
+    sys.exit(1)
+PY
+printf '[OK] REST 认证通过\n'
 printf '==> PostgreSQL 18 张表由镜像首次启动时自动建好\n'
 
 PORT="$(grep -E '^PORT_WEB=' .env | head -1 | cut -d= -f2)"
@@ -83,16 +209,25 @@ printf '访问地址：%s\n' "$CDCIM_BASE_URL"
 
 cd ..
 step 6 "健康与冒烟"
-python3 scripts/check_stack.py --mode all
-python3 scripts/smoke_e2e.py --point-id 1001   # 模拟器生成 1001~3000；7001 只出现在 DDL 示例里
+# 捕获退出码再判：既保留 fail-fast，也能让 [SUMMARY] 记录到具体是哪一项失败
+HC=0; "$PY" scripts/check_stack.py --mode all || HC=$?
+[ "$HC" -eq 0 ] || fail "健康探测未全绿（见上方表格与 /readyz 的 checks）"
+
+SM=0; "$PY" scripts/smoke_e2e.py --point-id 1001 || SM=$?   # 模拟器生成 1001~3000
+[ "$SM" -eq 0 ] || fail "端到端冒烟失败（见上方判读表）"
 
 if [ "$MODE" = "full" ]; then
   step 7 "断网补传（断链 ${DROP_SECONDS} 秒）"
-  python3 scripts/verify_backfill.py --drop-seconds "$DROP_SECONDS"
+  BACKFILL_ARGS=(--drop-seconds "$DROP_SECONDS")
+  # 规模留空时用 verify_backfill 的默认值（2000 测点 / 300 设备，容量口径）
+  if [ -n "$POINTS" ]; then BACKFILL_ARGS+=(--points "$POINTS"); fi
+  BF=0; "$PY" scripts/verify_backfill.py "${BACKFILL_ARGS[@]}" || BF=$?
+  [ "$BF" -eq 0 ] || fail "断网补传未达判据（见上方观测表与 [HINT]）"
 else
   printf '\n[跳过] 断网补传。需要时执行：bash deploy/verify.sh full 1800\n'
 fi
 
 step 8 "完成"
-printf '全部执行完毕。日志：deploy/%s\n' "$LOG"
-printf '请把本日志贴回对话；观测表数值需人工填入 docs/05-实施/03-数据链路验证报告.md\n'
+printf '本次运行结束。日志已归档，无需从终端拷贝：\n'
+printf '  %s\n' "$LOG_DIR/verify-latest.log"
+printf '历史日志同目录（保留最近 15 份）。观测表数值仍需填 docs/05-实施/03-数据链路验证报告.md\n'

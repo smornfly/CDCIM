@@ -229,7 +229,11 @@ def run(args: argparse.Namespace) -> int:
     manifest_handle = None
     if queue_path is not None:
         queue_path.parent.mkdir(parents=True, exist_ok=True)
-        queue_handle = queue_path.open("a", encoding="utf-8")
+        # 每次启动视为一次新的断链会话：默认清空，否则上一轮的残留会被 replay_queue
+        # 当成"本次落盘"重放——对账虽不受影响（清单只含本次），但会把历史时间戳灌回库里，
+        # 并让 replay_sent 大于 buffered，指标不可解释。跨进程续传用 --queue-append 显式开启
+        # （生产语义上，续传由 collector 的 SQLite 缓冲承担，模拟器不需要）。
+        queue_handle = queue_path.open("a" if args.queue_append else "w", encoding="utf-8")
     if manifest_path is not None:
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_handle = manifest_path.open("w", encoding="utf-8")
@@ -256,6 +260,23 @@ def run(args: argparse.Namespace) -> int:
     try:
         while not STOP.is_set():
             now = time.monotonic()
+            # 恢复补传的触发必须独立于"是否有样本到期"。若把这段放在发送之后，
+            # 恰好在断链结束时没有到期样本，补传就会一直等到下一次发送才启动；
+            # 短跑场景（样本周期 > 剩余时长）则完全不启动——表现为 buffered>0 而
+            # replay_sent=0，数据静默不补。
+            if not dropped_window_done and now >= drop_end and queue_handle is not None:
+                dropped_window_done = True
+                queue_handle.close()
+                queue_handle = None
+                print(f"[info] 断链窗口结束，开始补传 {queue_path}；"
+                      f"速率上限 {args.replay_rate:.0f}/s", flush=True)
+                replay_thread = threading.Thread(
+                    target=replay_queue,
+                    args=(publisher, points, queue_path, args.replay_rate, stats),
+                    daemon=True,
+                )
+                replay_thread.start()
+
             if now >= deadline:
                 break
             if not heap:
@@ -312,18 +333,6 @@ def run(args: argparse.Namespace) -> int:
                 last_stats_at = now
                 next_stats += 10.0
 
-            if not dropped_window_done and now >= drop_end and queue_handle is not None:
-                dropped_window_done = True
-                queue_handle.close()
-                queue_handle = None
-                print(f"[info] 断链窗口结束，开始补传 {queue_path}；"
-                      f"速率上限 {args.replay_rate:.0f}/s", flush=True)
-                replay_thread = threading.Thread(
-                    target=replay_queue,
-                    args=(publisher, points, queue_path, args.replay_rate, stats),
-                    daemon=True,
-                )
-                replay_thread.start()
         if replay_thread is not None and replay_thread.is_alive():
             print(f"[info] 等待补传线程收尾（上限 {args.replay_grace:.0f}s）", flush=True)
             replay_thread.join(timeout=args.replay_grace)
@@ -402,6 +411,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="补传速率 msg/s，默认 480（43 万条 15 min 补齐，见 FR-M1-06）")
     parser.add_argument("--queue-file", default=".simulator/edge-queue.jsonl",
                         help="断链落盘队列路径")
+    parser.add_argument("--queue-append", action="store_true",
+                        help="沿用已有队列文件（默认每次启动清空，避免历史残留被重放）")
     parser.add_argument("--queue-quota-mb", type=float, default=150.0,
                         help="落盘队列配额 MB，默认 150（FR-M1-06）")
     parser.add_argument("--manifest", default="", help="断链期间落盘记录的清单（供 verify_backfill 对账）")

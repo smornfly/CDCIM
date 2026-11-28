@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """逐个探测 CDCIM 容器健康状态，输出表格；任一目标失败则非零退出。
 
-HTTP 目标走 `/healthz`（接口 47），TCP 目标只判断端口可连通。
+HTTP 目标走 `/healthz`（容器存活）；`/readyz` 单独一项，用来暴露"进程活着但
+依赖不可用"的情况——这类故障在健康表上全绿，却会让查询接口持续 503。
+TCP 目标只判断端口可连通。
 容器与端口以 docs/03-架构/07-物理视图.md TAB-ARCH-121 为准。
 """
 
@@ -84,6 +86,29 @@ def check_http(base_url: str, timeout: float, label: str, path: str) -> CheckRes
     return CheckResult(label, "HTTP", address, ok, result.elapsed_ms, detail)
 
 
+def check_readyz(base_url: str, timeout: float) -> CheckResult:
+    """就绪探针：除进程存活外，还校验只读查询依赖的存储。
+
+    ``/healthz`` 恒 200，看不见"TDengine 连不上/认证失败"；那类故障的表现是
+    冒烟查询 503 而健康表全绿，定位成本极高。把 ``/readyz`` 纳入探测后，
+    这一项失败就直接指出是哪个依赖，不必再去翻容器日志。
+    """
+    result = get_json(base_url, "/readyz", timeout)
+    address = f"{base_url}/readyz"
+    if result.error:
+        return CheckResult("api-依赖", "HTTP", address, False, result.elapsed_ms, result.error)
+    ok = 200 <= result.status < 300
+    detail = f"HTTP {result.status}"
+    body = result.body
+    if isinstance(body, dict):
+        checks = body.get("checks")
+        if isinstance(checks, dict) and checks:
+            detail += " " + ",".join(f"{name}={state}" for name, state in checks.items())
+        elif body.get("ready") is not None:
+            detail += f" ready={body['ready']}"
+    return CheckResult("api-依赖", "HTTP", address, ok, result.elapsed_ms, detail)
+
+
 def check_tcp(host: str, port: int, timeout: float, label: str, detail_label: str) -> CheckResult:
     address = f"{host}:{port}"
     started = time.perf_counter()
@@ -125,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
         results.append(check_http(base_url, args.timeout, "api-service", "/healthz"))
     if args.mode in ("all", "http") and selected("web"):
         results.append(check_http(base_url, args.timeout, "反向代理", "/healthz"))
+    if args.mode in ("all", "http") and selected("ready"):
+        results.append(check_readyz(base_url, args.timeout))
 
     if args.mode == "tcp":
         warn("仅做 TCP 探测时不校验 API 语义。",

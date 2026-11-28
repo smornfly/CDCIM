@@ -58,7 +58,11 @@ def query_latest(base_url: str, api_prefix: str, point_id: int, timeout: float,
         if result.ok:
             return extract_latest(result.body), path, result.elapsed_ms, result.status
         if result.status not in (404, 405):
-            return None, f"{path} -> HTTP {result.status}", result.elapsed_ms, result.status
+            # 503 不是"测点没数据"，而是"查询所依赖的存储不可用"；把错误码带出来，
+            # 才能一眼区分 CDCIM-SYS-002（依赖故障）与 CDCIM-RES-001（测点无数据）。
+            code = result.body.get("code") if isinstance(result.body, dict) else ""
+            detail = f"{path} -> HTTP {result.status}" + (f" ({code})" if code else "")
+            return None, detail, result.elapsed_ms, result.status
     return None, "两个候选路径均未返回数据", 0.0, last_status
 
 
@@ -150,7 +154,8 @@ def main(argv: list[str] | None = None) -> int:
             [
                 ["查询路径", hit_path],
                 ["结果", "未取到最新值"],
-                ["建议", "确认 point_id 已入台账、模拟器 topic 前缀与采集网关订阅一致"],
+                ["判读", "503=依赖不可用（先看 GET /readyz 的 tdengine）；404=测点无数据"],
+                ["建议", "先跑 bash deploy/diagnose.sh 定位停在哪一段，再修；不要反复重跑本脚本"],
             ],
         )
         print("\n[FAIL] 端到端断言失败：接口未返回该测点的最新值。", file=sys.stderr)

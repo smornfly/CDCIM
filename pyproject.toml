@@ -39,8 +39,9 @@ package-dir = { "" = "core/shared" }
 packages = ["cdcim_shared"]
 
 [tool.pytest.ini_options]
-# 让 pytest 直接找到 cdcim_shared 与 stream/window.py，无需先 pip install（本地冒烟用）
-pythonpath = ["core/shared", "core/stream"]
+# 让 pytest 直接找到 cdcim_shared 与 collect/stream 的入口模块，无需先 pip install
+# （core/collector/buffer.py 与 core/stream/window.py 都是同级导入，不是包）
+pythonpath = ["core/shared", "core/stream", "core/collector"]
 testpaths = ["core/shared/tests"]
 asyncio_mode = "auto"
 addopts = "-q"
