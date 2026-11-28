@@ -5,11 +5,14 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "strict": true,
+    // 只检自己的源码，不检 node_modules 里的 .d.ts：echarts 等库的声明文件
+    // 与 ESNext 目标不兼容（TS1203），这属第三方库写法，不是本项目的问题。
+    "skipLibCheck": true,
     "jsx": "preserve",
     "resolveJsonModule": true,
     "isolatedModules": true,
     "noEmit": true,
-    "types": ["vite/client"],
+    "types": ["vite/client", "node"],
     "paths": { "@/*": ["./src/*"] }
   },
   "include": ["src/**/*.ts", "src/**/*.vue", "vite.config.ts"]
