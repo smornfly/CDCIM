@@ -3,7 +3,9 @@ import { onMounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import { getHistory, getLatest } from '@/api/client'
 
-const pointId = ref(7001)
+// 默认测点必须是模拟器真实生成的号段（1001 起）。7001 只存在于 initdb 的 DDL
+// 示例里，查它必然 404，页面会显示错误而不是曲线——M4「最小链路可出图」就卡在这。
+const pointId = ref(1001)
 const latest = ref<{ ts: string; value: number | null } | null>(null)
 const error = ref('')
 const chartEl = ref<HTMLDivElement | null>(null)
@@ -18,7 +20,9 @@ async function load(): Promise<void> {
   try {
     const [head, series] = await Promise.all([
       getLatest(pointId.value),
-      getHistory(pointId.value, toIso(start), toIso(end), '1m'),
+      // 用 raw 而不是 1m：1m 降采样表依赖 60 s 窗口关闭后才落库，新装环境里
+      // 第一次打开页面时它可能还是空的，而原始表在主链路一通就有数据。
+      getHistory(pointId.value, toIso(start), toIso(end), 'raw'),
     ])
     latest.value = head
     if (!chartEl.value) return
