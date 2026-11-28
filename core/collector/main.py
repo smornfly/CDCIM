@@ -241,21 +241,68 @@ class Collector:
     # ------------------------------------------------------------------ 发布协程
 
     async def publisher_loop(self) -> None:
-        """在线发布：批量取出 → 逐条 send（Kafka 侧再按 linger 成批）→ 失败即落盘。"""
+        """在线发布：整批先提交 send，再统一等确认 → 失败逐条落盘。
+
+        **不能用逐条 `send_and_wait`**：那是「发一条等一次 broker 确认」，
+        吞吐上限 = 1 / 往返时延，实测约 170 条/秒。补传灌入 370 条/秒时，
+        内存队列（10 000 深）约 25 s 后填满，此后按缺口比例持续丢样本——
+        2 000 测点口径下入库率恒为 45%，而 200 测点（4 011 条 < 队列深度）
+        靠缓冲躲过，表现为「小规模通过、正式规模腰斩」。
+        """
         assert self._producer is not None
         while not self._stop.is_set():
             batch = await self._take_batch()
             if not batch:
                 continue
-            sent = 0
-            for sample in batch:
-                if await self._send(self._producer, Topic.TELEMETRY_RAW, sample):
-                    sent += 1
-                else:
-                    await self._buffer_sample(sample)
+            sent, failed = await self._send_batch(self._producer, Topic.TELEMETRY_RAW, batch)
             self.counters["published"] += sent
             if sent:
                 self._first_published.set()
+            for sample in failed:
+                await self._buffer_sample(sample)
+
+    async def _send_batch(
+        self, producer: AIOKafkaProducer, topic: str, batch: list[TelemetrySample]
+    ) -> tuple[int, list[TelemetrySample]]:
+        """整批提交后统一 gather，让 Kafka 客户端的 linger 真正起到批处理作用。
+
+        `await producer.send()` 返回的是 Future（metadata 稍后才就绪），
+        先收齐 Future 再 `gather`，n 条消息只付出一次往返的等待时间。
+        """
+        pending: list[tuple[TelemetrySample, Any]] = []
+        failed: list[TelemetrySample] = []
+        for sample in batch:
+            try:
+                future = await producer.send(
+                    topic,
+                    key=sample.partition_key.encode(),
+                    value=sample.model_dump_json().encode(),
+                )
+            except Exception as exc:  # noqa: BLE001 - 总线故障面未知，统一转入本地缓冲
+                self._note_send_error(exc, sample, topic)
+                failed.append(sample)
+                continue
+            pending.append((sample, future))
+
+        if pending:
+            results = await asyncio.gather(
+                *(future for _, future in pending), return_exceptions=True
+            )
+            for (sample, _), result in zip(pending, results):
+                if isinstance(result, BaseException):
+                    self._note_send_error(result, sample, topic)
+                    failed.append(sample)
+        return len(batch) - len(failed), failed
+
+    def _note_send_error(self, exc: BaseException, sample: TelemetrySample, topic: str) -> None:
+        self.counters["publish_error"] += 1
+        log.error(
+            "kafka_send_failed",
+            msg="publish failed, falling back to disk buffer",
+            topic=topic,
+            error=type(exc).__name__,
+            point_id=sample.point_id,
+        )
 
     async def _take_batch(self) -> list[TelemetrySample]:
         batch: list[TelemetrySample] = []
@@ -275,27 +322,6 @@ class Collector:
             except asyncio.TimeoutError:
                 break
         return batch
-
-    async def _send(
-        self, producer: AIOKafkaProducer, topic: str, sample: TelemetrySample
-    ) -> bool:
-        try:
-            await producer.send_and_wait(
-                topic,
-                key=sample.partition_key.encode(),
-                value=sample.model_dump_json().encode(),
-            )
-            return True
-        except Exception as exc:  # noqa: BLE001 - 总线故障面未知，统一转入本地缓冲
-            self.counters["publish_error"] += 1
-            log.error(
-                "kafka_send_failed",
-                msg="publish failed, falling back to disk buffer",
-                topic=topic,
-                error=type(exc).__name__,
-                point_id=sample.point_id,
-            )
-            return False
 
     async def _buffer_sample(self, sample: TelemetrySample) -> None:
         """落盘必须在协程外执行（PY-06：SQLite 的 fsync 是同步阻塞调用）。"""
@@ -325,7 +351,12 @@ class Collector:
     # ------------------------------------------------------------------ 补传协程
 
     async def replay_loop(self) -> None:
-        """按事件时间补传，独立主题 + 令牌桶限速（D-41）。"""
+        """按事件时间补传，独立主题 + 令牌桶限速（D-41）。
+
+        同样整批提交、统一 gather：逐条 `send_and_wait` 会把补传速率压到
+        ~170 条/秒，低于 `buffer_replay_rate_per_s` 的 480 上限，
+        直接导致 FR-M1-06「补齐 ≤ 15 min」在 43 万条口径下不可能达成。
+        """
         assert self._producer is not None
         interval = 1.0 / max(1, self._settings.buffer_replay_rate_per_s)
         while not self._stop.is_set():
@@ -335,18 +366,41 @@ class Collector:
             if not chunks:
                 await asyncio.sleep(1.0)
                 continue
-            acked: list[int] = []
+
+            pending: list[tuple[int, Any]] = []
             for seq, sample in chunks:
                 if self._stop.is_set():
                     break
                 replay_sample = sample.model_copy(
                     update={"ts_source": "replay", "replay": True, "produced_at": utc_now()}
                 )
-                if not await self._send(self._producer, Topic.TELEMETRY_REPLAY, replay_sample):
-                    break     # 仍是断连：保留队列，下一轮再试
+                try:
+                    future = await self._producer.send(
+                        Topic.TELEMETRY_REPLAY,
+                        key=replay_sample.partition_key.encode(),
+                        value=replay_sample.model_dump_json().encode(),
+                    )
+                except Exception as exc:  # noqa: BLE001 - 仍是断连：保留队列，下一轮再试
+                    self._note_send_error(exc, replay_sample, Topic.TELEMETRY_REPLAY)
+                    break
+                pending.append((seq, future))
+
+            if not pending:
+                await asyncio.sleep(1.0)
+                continue
+
+            # 令牌桶：整批提交后按条数补足等待，保持平均速率不超过配置值
+            await asyncio.sleep(interval * len(pending))
+            results = await asyncio.gather(
+                *(future for _, future in pending), return_exceptions=True
+            )
+            acked: list[int] = []
+            for (seq, _), result in zip(pending, results):
+                if isinstance(result, BaseException):
+                    self._note_send_error(result, chunks[0][1], Topic.TELEMETRY_REPLAY)
+                    continue
                 acked.append(seq)
                 self.counters["replayed"] += 1
-                await asyncio.sleep(interval)
             if acked:
                 await asyncio.to_thread(self._buffer.ack, acked)
                 log.info("replay_flushed", msg="buffered samples replayed", rows=len(acked))
