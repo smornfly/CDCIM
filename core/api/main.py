@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field  # noqa: E402
 
 from cdcim_shared.config import Settings, get_settings  # noqa: E402
 from cdcim_shared.logging import configure_logging, get_logger  # noqa: E402
-from cdcim_shared.timeutil import utc_now  # noqa: E402
+from cdcim_shared.timeutil import from_millis, to_iso_ms, utc_now  # noqa: E402
 
 from errors import ApiError, P4_NOT_IMPLEMENTED, problem_response  # noqa: E402
 from security import (  # noqa: E402
@@ -59,6 +59,19 @@ def _pick_value(v_double: object, v_int: object, v_bool: object) -> object:
         if value is not None:
             return value
     return None
+
+
+def _ts_to_iso(value: object) -> str:
+    """把 ``CAST(ts AS BIGINT)`` 得到的毫秒整数格式化成带 UTC 偏移的 ISO 8601。
+
+    不能直接给 taosrest 的 TIMESTAMP 列做 ``str()``：它返回的是**不带时区**的
+    datetime（按服务端 TZ 解释），序列化成 ``2026-11-28 01:57:02.123`` 后，
+    前端按本地时区解析就会整体偏移 8 小时——D-31「时间戳不加工」在对外契约上被破坏。
+    取毫秒整数再补 ``+00:00``，是唯一不受容器 TZ 影响的写法。
+    """
+    if isinstance(value, int):
+        return to_iso_ms(from_millis(value))
+    return str(value)
 
 
 # ------------------------------------------------------------------ 请求模型
@@ -250,7 +263,7 @@ async def latest(
     # 超级表没有名为 value 的列；三类值分列存储。ORDER BY + LIMIT 1 比 last(ts, col)
     # 更稳：后者返回二元组，多列并列时列数易错位。
     sql = (
-        f"SELECT ts, val_double, val_int, val_bool, quality "
+        f"SELECT CAST(ts AS BIGINT), val_double, val_int, val_bool, quality "
         f"FROM {settings.tdengine_database}.m_{point_id} ORDER BY ts DESC LIMIT 1"
     )
     rows = await _td_query(settings, sql)
@@ -259,7 +272,7 @@ async def latest(
     ts, v_double, v_int, v_bool, quality = rows[0]
     return PointValue(
         point_id=point_id,
-        ts=str(ts),
+        ts=_ts_to_iso(ts),
         value=_pick_value(v_double, v_int, v_bool),
         quality=_QUALITY_BY_CODE.get(int(quality or 0), "uncertain"),
     )
@@ -302,14 +315,14 @@ async def history(
     )
     rows = await _td_query(
         settings,
-        f"SELECT ts, val_double, val_int, val_bool FROM {table} "
+        f"SELECT CAST(ts AS BIGINT), val_double, val_int, val_bool FROM {table} "
         f"WHERE ts >= '{_iso(t0)}' AND ts <= '{_iso(t1)}' ORDER BY ts",
     )
     return HistoryResponse(
         point_id=point_id,
         interval=interval,
         points=[
-            HistoryPoint(ts=str(r[0]), value=_pick_value(r[1], r[2], r[3])) for r in rows
+            HistoryPoint(ts=_ts_to_iso(r[0]), value=_pick_value(r[1], r[2], r[3])) for r in rows
         ],
         truncated=len(rows) >= 5000,
     )

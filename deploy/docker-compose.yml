@@ -317,13 +317,20 @@ services:
       TAOS_FIRST_EP: cdcim-tsdb:6030
       # TDengine 容器内必须显式声明 FQDN，否则客户端解析到容器 ID 会连接失败（健康检查超时）
       TAOS_FQDN: cdcim-tsdb
+      # root 口令必须与 .env 里的 TDENGINE_PASSWORD 一致：stream/api 走 REST 口令认证，
+      # 而镜像默认口令是 taosdata。两者不一致时 CLI 仍能连（本地 socket 不看口令），
+      # 表现为"容器全绿、库里一行数据都没有、查询接口 503"——最难定位的一类假健康。
+      # 3.3.2.0 的入口脚本不读这个变量，真正的同步动作在 verify.sh 第 5 步的 ALTER USER。
+      TAOS_ROOT_PASSWORD: ${TDENGINE_PASSWORD}
     healthcheck:
       <<: *health-defaults
       # 首次启动需初始化数据目录，start_period 放宽到 90 s
       interval: 10s
       start_period: 90s
       retries: 10
-      test: ["CMD-SHELL", "taos -h cdcim-tsdb -s 'SHOW DATABASES;' > /dev/null 2>&1"]
+      # 两个分支：口令尚未同步时走默认口令，已同步（verify.sh 执行过 ALTER）时走环境变量里的口令。
+      # $$ 让 compose 把 $ 透传给容器 shell，不在解析期替换。
+      test: ["CMD-SHELL", "taos -h cdcim-tsdb -s 'SHOW DATABASES;' > /dev/null 2>&1 || taos -h cdcim-tsdb -u root -p\"$$TAOS_ROOT_PASSWORD\" -s 'SHOW DATABASES;' > /dev/null 2>&1"]
     logging: *default-logging
 
   # ==========================================================
