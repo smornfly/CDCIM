@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from _logfile import start_log
+
 import argparse
 import subprocess
 import sys
@@ -76,6 +78,7 @@ def values_equal(actual: Any, expected: float) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    start_log("smoke-e2e")
     parser = argparse.ArgumentParser(description="CDCIM 采集→入库→可查 端到端冒烟")
     add_common_args(parser)
     parser.add_argument("--point-id", type=int, default=1001, help="测点 ID，默认 1001")

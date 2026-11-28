@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from _logfile import start_log
+
 import argparse
 import json
 import subprocess
@@ -174,6 +176,7 @@ def diagnose(sample_rows: list[list[Any]]) -> tuple[str, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    start_log("verify-backfill")
     parser = argparse.ArgumentParser(description="CDCIM 断链缓存与断点补传验证")
     add_common_args(parser)
     parser.add_argument("--point-id", type=int, default=1001,

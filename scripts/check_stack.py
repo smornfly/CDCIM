@@ -9,6 +9,8 @@ TCP 目标只判断端口可连通。
 
 from __future__ import annotations
 
+from _logfile import start_log
+
 import argparse
 import json
 import socket
@@ -122,6 +124,7 @@ def check_tcp(host: str, port: int, timeout: float, label: str, detail_label: st
 
 
 def main(argv: list[str] | None = None) -> int:
+    start_log("check-stack")
     parser = argparse.ArgumentParser(description="CDCIM 容器健康探测")
     add_common_args(parser)
     parser.add_argument("--host", default="", help="TCP 探测的主机；默认取 --base-url 的 hostname")

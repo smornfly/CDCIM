@@ -19,8 +19,11 @@ P4 时这条路径**没有消费者**：collector 断连后把样本落 SQLite�
 
 from __future__ import annotations
 
+from _logfile import start_log
+
 import argparse
 import base64
+import shutil
 import json
 import socket
 import subprocess
@@ -73,6 +76,7 @@ def wait_port(host: str, port: int, timeout: float) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    start_log("verify-replay-path")
     parser = argparse.ArgumentParser(description="补传路径验证（collector 缓冲 → telemetry.replay）")
     parser.add_argument("--outage-seconds", type=float, default=25.0, help="总线断开时长，默认 25 s")
     parser.add_argument("--points", type=int, default=20, help="模拟器测点数，默认 20")
@@ -90,12 +94,32 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     print("== 0 预检 ==")
+    if shutil.which("docker") is None:
+        print("[FAIL] 找不到 docker CLI。本脚本要在 WSL / Ubuntu 侧执行（宿主 Windows 无 docker）。",
+              file=sys.stderr)
+        return 2
     for name in ("cdcim-broker", "cdcim-collector", "cdcim-stream", "cdcim-mqtt", "cdcim-tsdb"):
         running = docker("ps", "-q", "-f", f"name={name}", check=False).stdout.strip()
         print(f"  {name}: {'运行中' if running else '未运行'}")
         if not running:
             print(f"[FAIL] 容器 {name} 未运行，先起栈再验。", file=sys.stderr)
             return 2
+
+    print("\n== 0.5 确认补传消费者已上线 ==")
+    logs = docker("logs", "--tail", "800", "cdcim-stream", check=False)
+    text = (logs.stdout or "") + (logs.stderr or "")
+    if "replay_consumer_started" in text:
+        print("  stream 已启动 cg-compute-replay 消费者")
+    elif "replay_consumer_unavailable" in text:
+        print("[FAIL] 补传消费者创建失败（topic 或 broker 未就绪），本脚本会白跑。",
+              file=sys.stderr)
+        print("       先看 docker logs cdcim-stream | grep replay_consumer_unavailable", file=sys.stderr)
+        return 2
+    else:
+        print("[FAIL] 运行中的 stream 没有补传消费者——多半是**镜像没重建**，", file=sys.stderr)
+        print("       旧代码里根本没有这段逻辑，跑下去只会得到「补传没落库」的假结论。", file=sys.stderr)
+        print("       先执行：bash deploy/verify.sh quick（会重建 collector/stream 镜像）", file=sys.stderr)
+        return 2
 
     print("\n== 1 记录基线 ==")
     before = td_query("SELECT COUNT(*) FROM dcim.st_metric WHERE ts_source = 2",

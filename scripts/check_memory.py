@@ -18,6 +18,8 @@ compose 里声明的 mem_limit 对比，最后汇总与整机配额对比。
 
 from __future__ import annotations
 
+from _logfile import start_log
+
 import argparse
 import json
 import subprocess
@@ -77,6 +79,7 @@ def sample() -> dict[str, dict[str, float]]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    start_log("check-memory")
     parser = argparse.ArgumentParser(description="CDCIM 容器内存峰值采样（M4 条款 2）")
     parser.add_argument("--samples", type=int, default=30, help="采样次数，默认 30")
     parser.add_argument("--interval", type=float, default=2.0, help="采样间隔秒，默认 2")

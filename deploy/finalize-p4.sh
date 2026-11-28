@@ -21,6 +21,7 @@ LOG_DIR="${CDCIM_LOG_DIR:-logs}"
 mkdir -p "$LOG_DIR"
 LOG_DIR="$(cd "$LOG_DIR" && pwd)"
 LOG="$LOG_DIR/finalize-$(date +%Y%m%d-%H%M%S).log"
+export CDCIM_LOG_ACTIVE=1     # 子脚本不必重复落盘，见 scripts/_logfile.py
 
 exec 3>&1 4>&2
 exec > >(tee -a "$LOG") 2>&1

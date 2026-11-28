@@ -23,6 +23,9 @@ mkdir -p "$LOG_DIR"
 # 转成绝对路径：脚本后面会 cd 到仓库根，相对路径在收尾时就指错地方了
 LOG_DIR="$(cd "$LOG_DIR" && pwd)"
 LOG="$LOG_DIR/verify-$(date +%Y%m%d-%H%M%S).log"
+# 子脚本（check_stack / smoke_e2e / verify_backfill）不再各自建日志：
+# 父进程这份已经包含它们的全部输出，重复落盘只会产出碎片。
+export CDCIM_LOG_ACTIVE=1
 
 exec 3>&1 4>&2                      # 备份原 stdout/stderr，供收尾时输出提示
 exec > >(tee -a "$LOG") 2>&1

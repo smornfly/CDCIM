@@ -19,6 +19,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core" / "shared"))
 sys.path.insert(0, str(ROOT / "core" / "stream"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from _logfile import start_log  # noqa: E402
+
+start_log("verify-writer-sql")
 
 for name in ("taosrest",):
     try:
