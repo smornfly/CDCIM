@@ -221,8 +221,40 @@ if [ "$MODE" = "full" ]; then
   BACKFILL_ARGS=(--drop-seconds "$DROP_SECONDS")
   # 规模留空时用 verify_backfill 的默认值（2000 测点 / 300 设备，容量口径）
   if [ -n "$POINTS" ]; then BACKFILL_ARGS+=(--points "$POINTS"); fi
+  # 把采集与计算两侧的容器日志实时并进本日志：对账只说「少了多少」，
+  # queue_full_drop / tdengine_write_failed 才说明「丢在哪一段」。
+  # 用 -m 限制匹配条数，避免刷屏把日志撑爆（正常情况一条都不会出现）。
+  # 注意：收尾只 kill 这两个 tail，绝不能裸 `wait`——那会连 tee 一起等，脚本永远不退出。
+  TAIL_PIDS=()
+  if docker ps -q -f name=cdcim-collector | grep -q .; then
+    docker logs -f --tail 0 cdcim-collector 2>&1 \
+      | grep --line-buffered -m 200 -E '"level": "(warning|error)"|collector_stats' >>"$LOG" 2>&1 &
+    TAIL_PIDS+=($!)
+  fi
+  if docker ps -q -f name=cdcim-stream | grep -q .; then
+    docker logs -f --tail 0 cdcim-stream 2>&1 \
+      | grep --line-buffered -m 100 -E 'tdengine_write_failed|batch_to_dlq|seek_back_failed|offset_commit_failed' >>"$LOG" 2>&1 &
+    TAIL_PIDS+=($!)
+  fi
+
   BF=0; "$PY" scripts/verify_backfill.py "${BACKFILL_ARGS[@]}" || BF=$?
-  [ "$BF" -eq 0 ] || fail "断网补传未达判据（见上方观测表与 [HINT]）"
+
+  for pid in "${TAIL_PIDS[@]+"${TAIL_PIDS[@]}"}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  # kill 的是管道末端的 grep；docker logs -f 只有下次写出时才收到 SIGPIPE，
+  # 不主动收掉会残留到下一轮，往已归档的日志里继续追加。
+  pkill -f "docker logs -f --tail 0 cdcim-" 2>/dev/null || true
+  if [ "$BF" -ne 0 ]; then
+    # 补传失败时把两侧的最近计数一起打出来：对账只说「少了多少」，
+    # 而 queue_drop / publish_error 才说明「丢在哪一段」。
+    # 2026-11-28 那次 45% 入库率如果当时就打印这段，就不用事后翻容器了。
+    printf '\n==> 采集侧最近一次统计（queue_drop / publish_error / buffer_overflow）\n'
+    docker logs --tail 400 cdcim-collector 2>&1 | grep '"collector_stats"' | tail -1 || true
+    printf '\n==> 计算侧最近 10 条写库告警（tdengine_write_failed / dlq）\n'
+    docker logs --tail 400 cdcim-stream 2>&1 | grep -E 'tdengine_write_failed|dlq|offset_commit_failed' | tail -10 || true
+    fail "断网补传未达判据（见上方观测表与 [HINT]）"
+  fi
 else
   printf '\n[跳过] 断网补传。需要时执行：bash deploy/verify.sh full 1800\n'
 fi

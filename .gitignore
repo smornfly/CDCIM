@@ -56,3 +56,6 @@ docs/assets/**/*.drawio.bak
 
 # ===== 智能体内部 =====
 .workbuddy/memory/
+
+# 文档导出与一次性取证脚本的工作目录（产物可重生成）
+output/
