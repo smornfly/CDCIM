@@ -44,11 +44,14 @@ step() { printf '\n===== %s =====\n' "$1"; }
 fail() { printf '[FAIL] %s\n' "$1" >&2; exit 1; }
 
 REPO_DIR="$(cd .. && pwd)"
-if [ -x "$REPO_DIR/.venv/bin/python3" ]; then
+# 与 verify.sh 保持同一套优先顺序：conda 环境 → 仓库 .venv → 系统 python3
+if [ -n "${CONDA_PREFIX:-}" ] && [ -x "$CONDA_PREFIX/bin/python3" ]; then
+  PY="$CONDA_PREFIX/bin/python3"
+elif [ -x "$REPO_DIR/.venv/bin/python3" ]; then
   PY="$REPO_DIR/.venv/bin/python3"
 else
   PY="$(command -v python3 || true)"
-  [ -n "$PY" ] || fail "找不到 python3"
+  [ -n "$PY" ] || fail "找不到 python3（推荐先跑 bash deploy/setup-wsl-conda.sh）"
 fi
 
 PORT="$(grep -E '^PORT_WEB=' .env 2>/dev/null | head -1 | cut -d= -f2)"

@@ -53,20 +53,23 @@ fail() { printf '[FAIL] %s\n' "$1" >&2; exit 1; }
 step 0 "环境检查"
 command -v docker >/dev/null 2>&1 || fail "缺少 docker，请先安装（参考官方文档或 Docker Desktop 集成）"
 
-# 解释器统一：优先仓库根的 .venv（模拟器要 paho-mqtt，系统 python3 通常没装）。
-# 不做这一步的后果是"换个没激活 venv 的终端跑，check_stack 全绿、冒烟报缺 paho-mqtt"，
+# 解释器统一：conda base → 仓库 .venv → 系统 python3（模拟器要 paho-mqtt）。
+# 不做这一步的后果是"换个没激活环境的终端跑，check_stack 全绿、冒烟报缺 paho-mqtt"，
 # 失败点离真因很远。这里显式选定并自检，失败信息直接给出修法。
 REPO_DIR="$(cd .. && pwd)"
-if [ -x "$REPO_DIR/.venv/bin/python3" ]; then
+if [ -n "${CONDA_PREFIX:-}" ] && [ -x "$CONDA_PREFIX/bin/python3" ]; then
+  PY="$CONDA_PREFIX/bin/python3"
+  printf '[OK] 解释器：conda 环境 %s\n' "${CONDA_DEFAULT_ENV:-$CONDA_PREFIX}"
+elif [ -x "$REPO_DIR/.venv/bin/python3" ]; then
   PY="$REPO_DIR/.venv/bin/python3"
   printf '[OK] 解释器：仓库虚拟环境 .venv\n'
 else
   PY="$(command -v python3 || true)"
-  [ -n "$PY" ] || fail "找不到 python3：apt install python3，或在仓库根建 .venv"
-  printf '[WARN] 未找到 .venv，使用系统 python3（%s）\n' "$PY"
+  [ -n "$PY" ] || fail "找不到 python3：apt install python3，或跑 deploy/setup-wsl-conda.sh 建 conda base"
+  printf '[WARN] 未命中 conda 环境，使用系统 python3（%s）\n' "$PY"
 fi
 "$PY" -c "import paho.mqtt.client" 2>/dev/null || fail \
-  "当前解释器缺 paho-mqtt，模拟器无法发布报文。修法：① cd $REPO_DIR && python3 -m venv .venv && .venv/bin/pip install -r tools/simulator/requirements.txt；或 ② 直接 pip install paho-mqtt"
+  "当前解释器（$PY）缺 paho-mqtt，模拟器无法发布报文。修法：① bash deploy/setup-wsl-conda.sh（推荐，一次配好 base 与清华源）；或 ② $PY -m pip install paho-mqtt"
 docker info >/dev/null 2>&1 || fail "Docker daemon 未运行：sudo service docker start 或打开 Docker Desktop 集成"
 docker compose version || fail "需要 Docker Compose v2（docker compose，不是 docker-compose）"
 printf '[OK] %s\n' "$(docker --version)"
