@@ -118,6 +118,12 @@ class Settings(BaseSettings):
     consumer_fetch_max_records: int = 500
     consumer_poll_timeout_ms: int = 200
 
+    # ---------------- 补传主题消费（P5-T0） ----------------
+    # collector 断连时把样本落 SQLite，恢复后补发到 telemetry.replay。
+    # 该主题此前无人消费，补传数据写进去就滞留在 topic 里——
+    # 和「口令假健康」同源：所有探针都绿，数据却静静地没进库。
+    replay_consumer_enabled: bool = True
+
     # ---------------- 降采样窗口 ----------------
     window_size_s: int = 60
     watermark_delay_s: int = 60         # 迟到阈值；超此值转 telemetry.late

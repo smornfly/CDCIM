@@ -241,6 +241,12 @@ class StreamWorker:
         self._pending: deque[TelemetrySample] = deque()
         #: 明细写连续失败次数，达到阈值才放弃该批（见 _on_write_failure）
         self._write_failures = 0
+        self._replay_write_failures = 0
+        #: 补传主题（telemetry.replay）的独立消费者与它自己的溢出队列。
+        #: 与在线消费完全分开：独立消费组、独立位点、独立攒批，
+        #: 补传洪峰既不阻塞在线消费，也不会把在线位点提交到补传数据上。
+        self._replay_consumer: AIOKafkaConsumer | None = None
+        self._replay_pending: deque[TelemetrySample] = deque()
         self.counters: dict[str, int] = {
             "consumed": 0,
             "written": 0,
@@ -249,6 +255,9 @@ class StreamWorker:
             "late": 0,
             "dlq": 0,
             "retry": 0,
+            "replay_consumed": 0,
+            "replay_written": 0,
+            "replay_error": 0,
         }
 
     # ------------------------------------------------------------------ 生命周期
@@ -263,6 +272,8 @@ class StreamWorker:
             max_poll_records=self._settings.consumer_fetch_max_records,
         )
         await self._consumer.start()
+        if self._settings.replay_consumer_enabled:
+            await self._ensure_replay_consumer()
         self._producer = AIOKafkaProducer(
             bootstrap_servers=self._settings.kafka_bootstrap_servers,
             acks=self._settings.kafka_acks,
@@ -275,6 +286,8 @@ class StreamWorker:
         self._stop.set()
         if self._consumer is not None:
             await self._consumer.stop()
+        if self._replay_consumer is not None:
+            await self._replay_consumer.stop()
         if self._producer is not None:
             await self._producer.stop()
 
@@ -287,12 +300,21 @@ class StreamWorker:
             if once:
                 return await self._run_once(once_timeout_s)
             ticker = asyncio.create_task(self._window_tick_loop(), name="window-tick")
+            replay_task = (
+                asyncio.create_task(self._replay_loop(), name="replay-consume")
+                if self._settings.replay_consumer_enabled else None
+            )
             try:
                 while not self._stop.is_set():
                     await self._consume_cycle()
             finally:
                 ticker.cancel()
-                await asyncio.gather(ticker, return_exceptions=True)
+                if replay_task is not None:
+                    replay_task.cancel()
+                await asyncio.gather(
+                    *[t for t in (ticker, replay_task) if t is not None],
+                    return_exceptions=True,
+                )
             return 0
         finally:
             await self.stop()
@@ -314,19 +336,96 @@ class StreamWorker:
         if batch:
             await self._flush(batch)
 
+    async def _ensure_replay_consumer(self) -> bool:
+        """确保补传消费者可用。返回是否可用。
+
+        不能只在启动时试一次：容器常比 topic 先起来（verify.sh 里容器在
+        step 3 起、13 个 topic 在 step 5 建），一次失败就会把整条补传路径
+        永久降级成「静默不消费」——正是 P4 那个缺陷的翻版。
+        """
+        if self._replay_consumer is not None:
+            return True
+        try:
+            consumer = AIOKafkaConsumer(
+                Topic.TELEMETRY_REPLAY,
+                bootstrap_servers=self._settings.kafka_bootstrap_servers,
+                group_id=ConsumerGroup.COMPUTE_REPLAY,
+                enable_auto_commit=False,
+                auto_offset_reset="earliest",
+                max_poll_records=self._settings.consumer_fetch_max_records,
+            )
+            await consumer.start()
+        except Exception as exc:  # noqa: BLE001 - 补传旁路不可用不应阻断在线
+            try:
+                await consumer.stop()      # 半启动的对象要收掉，否则连接泄漏
+            except Exception:              # noqa: BLE001
+                pass
+            log.warning("replay_consumer_unavailable",
+                        msg="telemetry.replay consumer not ready, will retry",
+                        error=type(exc).__name__)
+            return False
+        self._replay_consumer = consumer
+        log.info("replay_consumer_started",
+                 msg="consuming telemetry.replay with dedicated group",
+                 group=ConsumerGroup.COMPUTE_REPLAY)
+        return True
+
+    async def _replay_loop(self) -> None:
+        """消费 ``telemetry.replay``：collector 断连期间的磁盘缓冲补传数据。
+
+        P4 时这条主题**没有任何消费者**——collector 把缓冲补发进来，stream 只订
+        ``telemetry.raw``，数据就滞留在 topic 里，而所有健康检查都是绿的。
+        它与「TDengine 口令假健康」同源：不是没实现，是实现完没人接。
+
+        与在线路径的三点差异都是刻意的：
+
+        1. **独立消费组** ``cg-compute-replay``：位点与在线互不影响，补传洪峰
+           不会把在线位点推到补传数据上；
+        2. **不进窗口聚合**（``aggregate=False``）：补传样本的 ``ts`` 必定早于
+           当前水位线，窗口聚合会判 late 后丢弃，跑一遍只得到空结果；
+           而且它们所属的窗口在断连前就关闭了，重开会让在线窗口乱序关闭。
+           1 分钟粒度的补算留给「由 raw 重算」的离线任务；
+        3. **异常不退出进程**：补传是旁路，一条暂时不可用的主题不能拖垮在线链路，
+           出错只计数 + 记日志，1 s 后重试。
+        """
+        while not self._stop.is_set():
+            try:
+                if not await self._ensure_replay_consumer():
+                    await asyncio.sleep(10.0)
+                    continue
+                assert self._replay_consumer is not None
+                batch = await self._collect_from(self._replay_consumer, self._replay_pending)
+                if not batch:
+                    continue
+                self.counters["replay_consumed"] += len(batch)
+                await self._flush(batch, aggregate=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 旁路异常不得影响在线消费
+                self.counters["replay_error"] += 1
+                log.error("replay_loop_error", msg=str(exc)[:200],
+                          error=type(exc).__name__, **self.counters)
+                await asyncio.sleep(1.0)
+
     async def _collect_batch(self) -> list[TelemetrySample]:
-        """攒批：500 条或 200 ms，先到者触发（契约 §6、数据架构 §3.5）。"""
+        """在线路径攒批：500 条或 200 ms，先到者触发（契约 §6、数据架构 §3.5）。"""
         assert self._consumer is not None
+        return await self._collect_from(self._consumer, self._pending)
+
+    async def _collect_from(
+        self, consumer: AIOKafkaConsumer, pending: deque[TelemetrySample]
+    ) -> list[TelemetrySample]:
+        """从指定消费者攒一批。在线与补传共用同一套攒批语义，只是队列各用各的。"""
         max_rows = self._settings.write_batch_max_rows
         batch: list[TelemetrySample] = []
         # 上一轮超量取出的样本优先写，保证顺序与「不丢」同时成立
-        while self._pending and len(batch) < max_rows:
-            batch.append(self._pending.popleft())
+        while pending and len(batch) < max_rows:
+            batch.append(pending.popleft())
 
         deadline = time.monotonic() + self._settings.write_batch_max_delay_ms / 1000
         while len(batch) < max_rows:
             remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-            records = await self._consumer.getmany(
+            records = await consumer.getmany(
                 timeout_ms=min(remaining_ms, self._settings.consumer_poll_timeout_ms),
                 max_records=self._settings.consumer_fetch_max_records,
             )
@@ -338,7 +437,7 @@ class StreamWorker:
                     if len(batch) < max_rows:
                         batch.append(sample)
                     else:
-                        self._pending.append(sample)   # 不截断，留到下一轮
+                        pending.append(sample)   # 不截断，留到下一轮
             if batch and time.monotonic() >= deadline:
                 break
         return batch
@@ -356,60 +455,90 @@ class StreamWorker:
 
     # ------------------------------------------------------------------ 写库
 
-    async def _flush(self, batch: list[TelemetrySample]) -> None:
+    async def _flush(self, batch: list[TelemetrySample], *, aggregate: bool = True) -> None:
+        """写一批并提交位点。
+
+        ``aggregate=False`` 用于补传路径：这些样本的 ``ts`` 一定早于当前水位线，
+        ``TumblingWindowAggregator`` 会把它们判为 late 后直接丢弃，进聚合只会白跑一趟；
+        且它们所属的窗口在断连前就已关闭，重开会让在线窗口乱序关闭。
+        1 分钟粒度的补算留给「由 raw 重算」的离线任务，不放宽水位线。
+        """
         tags_by_device = {s.device_id: self._meta.tags_for(s.device_id) for s in batch}
         written = await self._with_retry(
             "insert_samples", lambda: self._writer.insert_samples(batch, tags_by_device)
         )
         if written is None:
-            await self._on_write_failure(batch)
+            await self._on_write_failure(batch, aggregate=aggregate)
             return
-        self._write_failures = 0
-        self.counters["written"] += written
-        windows = self._windows.ingest_many(batch)
-        closed = await self._with_retry(
-            "insert_windows", lambda: self._writer.insert_windows(windows)
-        )
-        if closed is None:
-            # 明细已落库；聚合失败不回滚明细（两条写路径独立，见数据架构 §3.5）
-            await self._to_dlq_windows(windows)
+        if aggregate:
+            self._write_failures = 0
+            self.counters["written"] += written
         else:
-            self.counters["windows_closed"] += len(windows)
-            self.counters["window_rows"] += closed
-        await self._commit()
+            self._replay_write_failures = 0
+            self.counters["replay_written"] += written
 
-    async def _on_write_failure(self, batch: list[TelemetrySample]) -> None:
+        if aggregate:
+            windows = self._windows.ingest_many(batch)
+            closed = await self._with_retry(
+                "insert_windows", lambda: self._writer.insert_windows(windows)
+            )
+            if closed is None:
+                # 明细已落库；聚合失败不回滚明细（两条写路径独立，见数据架构 §3.5）
+                await self._to_dlq_windows(windows)
+            else:
+                self.counters["windows_closed"] += len(windows)
+                self.counters["window_rows"] += closed
+        await self._commit(self._consumer if aggregate else self._replay_consumer)
+
+    async def _on_write_failure(self, batch: list[TelemetrySample], *,
+                                aggregate: bool = True) -> None:
         """写库失败：先回退位点重读同一批，连续失败才落 DLQ 并提交。
 
         原实现一次失败就 `DLQ + commit`，等于把整批样本标记成「已处理」——
         TDengine 抖动几秒，数据就静默消失，而这在 30 min 补传里几乎必然发生。
         回退重读的代价只是重复写入同 `ts`（TDengine 按主键覆盖，天然幂等）。
         """
-        assert self._consumer is not None
-        self._write_failures += 1
-        if self._write_failures >= WRITE_FAILURES_BEFORE_DLQ:
+        consumer = self._consumer if aggregate else self._replay_consumer
+        pending = self._pending if aggregate else self._replay_pending
+        failures = self._write_failures if aggregate else self._replay_write_failures
+        assert consumer is not None
+        failures += 1
+        if aggregate:
+            self._write_failures = failures
+        else:
+            self._replay_write_failures = failures
+
+        if failures >= WRITE_FAILURES_BEFORE_DLQ:
             await self._to_dlq(batch, error_class="downstream_unavailable")
-            await self._commit()
+            await self._commit(consumer)
             log.error(
                 "batch_to_dlq",
                 msg="write failed repeatedly, batch parked in DLQ and offset committed",
                 rows=len(batch),
-                failures=self._write_failures,
+                failures=failures,
+                path="online" if aggregate else "replay",
             )
-            self._write_failures = 0
+            if aggregate:
+                self._write_failures = 0
+            else:
+                self._replay_write_failures = 0
             return
 
         # 待写队列里是本批之后才取出的样本，回退后会重新读到，先清掉避免重复
-        self._pending.clear()
+        pending.clear()
         try:
-            await self._consumer.seek_to_committed()
+            await consumer.seek_to_committed()
         except Exception as exc:  # noqa: BLE001 - 回退失败则退回「落 DLQ + 提交」保底
-            log.error("seek_back_failed", msg=str(exc)[:200])
+            log.error("seek_back_failed", msg=str(exc)[:200],
+                      path="online" if aggregate else "replay")
             await self._to_dlq(batch, error_class="downstream_unavailable")
-            await self._commit()
-            self._write_failures = 0
+            await self._commit(consumer)
+            if aggregate:
+                self._write_failures = 0
+            else:
+                self._replay_write_failures = 0
             return
-        await asyncio.sleep(min(5.0, 0.5 * self._write_failures))
+        await asyncio.sleep(min(5.0, 0.5 * failures))
 
     async def _with_retry(self, operation: str, call: Callable[[], int]) -> int | None:
         """3 次退避重试，总时长 ≤ 8 s；仍失败返回 None（由调用方落 DLQ）。"""
@@ -431,10 +560,12 @@ class StreamWorker:
                 )
         return None
 
-    async def _commit(self) -> None:
-        assert self._consumer is not None
+    async def _commit(self, consumer: AIOKafkaConsumer | None = None) -> None:
+        target = consumer or self._consumer
+        if target is None:
+            return
         try:
-            await self._consumer.commit()
+            await target.commit()
         except Exception as exc:  # noqa: BLE001 - 位点提交失败会在下次 poll 重试
             log.error("offset_commit_failed", msg=str(exc)[:200])
 
