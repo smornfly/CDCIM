@@ -47,18 +47,31 @@ TD_PORT="$(grep -E '^PORT_TDENGINE=' deploy/.env 2>/dev/null | cut -d= -f2 || tr
 TD_REST="$(grep -E '^PORT_TDENGINE_REST=' deploy/.env 2>/dev/null | cut -d= -f2 || true)"; TD_REST="${TD_REST:-6041}"
 TD_PASS="$(grep -E '^TDENGINE_PASSWORD=' deploy/.env 2>/dev/null | cut -d= -f2 || true)"
 
-port_ok() { docker exec cdcim-tsdb sh -c "ss -lnt 2>/dev/null | grep -q ':${TD_PORT} '" 2>/dev/null; }
-rest_ok() {
-  curl -sS -m 5 -u "root:${TD_PASS}" -d 'SELECT 1' "http://127.0.0.1:${TD_REST}/rest/sql" 2>/dev/null | grep -q '"code":0'
+port_ok() {
+  # 容器镜像里没有 ss，只有 netstat —— 只用 ss 会恒为假，导致「明明起来了却判未就绪」
+  docker exec cdcim-tsdb sh -c "ss -lnt 2>/dev/null | grep -q ':${TD_PORT} '" 2>/dev/null \
+    || docker exec cdcim-tsdb sh -c "netstat -lnt 2>/dev/null | grep -q ':${TD_PORT} '" 2>/dev/null
 }
 
-step "0 用新 ulimits 重建 tsdb（保卷）"
-( cd deploy && docker compose up -d --no-deps --force-recreate tsdb ) || fail "重建 tsdb 失败（compose 文件可能写错）" "up"
-sleep 5
+# taosd 有应答就算通：code=0 是正常，code=855 是口令尚未同步（verify.sh 第 5 步会 ALTER USER），
+# 两者都证明 taosd 已经在服务端口上工作。
+rest_ok() {
+  local body
+  body="$(curl -sS -m 5 -u "root:${TD_PASS}" -d 'SELECT 1' "http://127.0.0.1:${TD_REST}/rest/sql" 2>/dev/null || true)"
+  printf '%s' "$body" | grep -qE '"code":(0|855)'
+}
+
+step "0 tsdb 状态确认（已在服务则不重建）"
+if port_ok && rest_ok; then
+  printf '  [跳过] tsdb 已在服务，无需重建\n'
+else
+  ( cd deploy && docker compose up -d --no-deps --force-recreate tsdb ) || fail "重建 tsdb 失败（compose 文件可能写错）" "up"
+  sleep 5
+fi
 printf '  容器内 nofile = '
 docker exec cdcim-tsdb sh -c 'ulimit -n' 2>/dev/null || printf '（读不到）\n'
 
-step "1 等 ${TD_PORT} 端口 + REST 双确认（最长 240 s）"
+step "1 等 ${TD_PORT} 端口 + REST 应答（最长 240 s）"
 deadline=$(( $(date +%s) + 240 )); ok=0
 while [ "$(date +%s)" -lt "$deadline" ]; do
   if port_ok && rest_ok; then ok=1; break; fi
@@ -76,7 +89,7 @@ if [ "$ok" -ne 1 ]; then
   docker logs --tail 20 cdcim-tsdb 2>&1 | sed 's/^/    /' || true
   fail "nofile 修正后 taosd 仍未监听 ${TD_PORT}，看上面日志" "notready"
 fi
-printf '  [OK] %s 监听中，REST code=0\n' "$TD_PORT"
+printf '  [OK] %s 监听中，REST 有应答\n' "$TD_PORT"
 
 step "2 拉起其余容器"
 ( cd deploy && docker compose up -d ) || fail "拉起其余容器失败" "updeps"
