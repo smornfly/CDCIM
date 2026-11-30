@@ -298,7 +298,11 @@ services:
     image: ${TSDB_IMAGE:-tdengine/tdengine:3.3.2.0}
     container_name: cdcim-tsdb
     restart: unless-stopped
-    mem_limit: 640m
+    # 640m 不足以创建 vgroup：每个 vnode 默认 96 MB 写缓冲 + 16 MB 缓存，
+    # 「CREATE DATABASE ... VGROUPS 2」实测卡 65 s 后报 vnode out of service，
+    # 随后 taosd 直接消失（cgroup OOM 计数在空载时为 0，看不出痕迹）。
+    # 提到 1600m，仍远低于 8 GB 总配额。
+    mem_limit: 1600m
     cpus: 1.5
     # TDengine 启动时默认 maxShellConns=50000，每个 vnode 还要额外打开一批句柄。
     # 容器默认 nofile=1024，会让 taosd 在初始化 mnode/dnode 阶段**静默退出**——
@@ -312,7 +316,7 @@ services:
       resources:
         limits:
           cpus: "1.5"
-          memory: 640M
+          memory: 1600M
     networks:
       - data-net
     ports:

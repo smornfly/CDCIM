@@ -60,7 +60,17 @@ td_answering() {
   printf '%s' "$body" | grep -qE '"code":(0|855)'
 }
 
-step "0 确认 TDengine 在服务"
+step "0 取证：内存与 OOM 痕迹"
+docker inspect cdcim-tsdb --format \
+  '  restarts={{.RestartCount}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' 2>/dev/null || true
+printf '  cgroup 内存：max=%s current=%s\n' \
+  "$(docker exec cdcim-tsdb sh -c 'cat /sys/fs/cgroup/memory.max 2>/dev/null' 2>/dev/null || echo '?')" \
+  "$(docker exec cdcim-tsdb sh -c 'cat /sys/fs/cgroup/memory.current 2>/dev/null' 2>/dev/null || echo '?')"
+printf '  memory.events：'
+docker exec cdcim-tsdb sh -c 'cat /sys/fs/cgroup/memory.events 2>/dev/null | tr "\n" " "' 2>/dev/null || true
+printf '\n'
+
+step "0.5 确认 TDengine 在服务"
 if td_answering; then
   printf '  [OK] REST 有应答（口令未同步也属正常，verify.sh 第 5 步会同步）\n'
 else
@@ -80,6 +90,24 @@ else
   fi
   printf '  [OK] REST 已应答\n'
 fi
+
+# 建库要在 dnode 上分配 vgroup；dnode 未 ready 时 DDL 必失败（卡 65 s 后
+# 报 vnode out of service）。这里先等它 ready，再交给 verify.sh。
+step "0.6 等 dnode ready（最长 240 s）"
+DNODE_OUT=""
+deadline=$(( $(date +%s) + 240 )); d_ok=0
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  DNODE_OUT="$(docker exec cdcim-tsdb taos -h cdcim-tsdb -s "SHOW DNODES" 2>&1 || true)"
+  if printf '%s' "$DNODE_OUT" | grep -qi 'ready'; then d_ok=1; break; fi
+  sleep 5
+done
+printf '%s' "$DNODE_OUT" | tail -4 | sed 's/^/  /'
+if [ "$d_ok" -ne 1 ]; then
+  printf '  [诊断] dnode 未 ready。taosd 日志尾部：\n'
+  docker logs --tail 40 cdcim-tsdb 2>&1 | sed 's/^/    /' || true
+  fail "dnode 240 s 未 ready，CREATE DATABASE 必然失败" "dnode"
+fi
+printf '  [OK] dnode ready\n' 
 
 step "1 verify.sh quick（建容器 → 等健康 → 建库建表建主题 → 同步口令 → 冒烟）"
 printf '  这一步约 3~8 分钟，包含 root 口令 ALTER 与 4 库 4 超级表初始化。\n'
