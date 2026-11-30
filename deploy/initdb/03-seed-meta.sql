@@ -89,7 +89,8 @@ SELECT p AS point_id,
             WHEN (1 + ((p - 1001) % 300)) % 5 = 2 THEN 'A'
             ELSE '℃' END,
        '4' || lpad(((1 + ((p - 1001) % 900))::text), 4, '0'),
-       CASE WHEN (1 + ((p - 1001) % 300)) % 5 = 4 THEN 60 ELSE 5 END,
+       -- 约束 ck_point_def_interval 只允许 5/30（设计文档写「慢变 60 s」，按库内约束走）
+       CASE WHEN (1 + ((p - 1001) % 300)) % 5 = 4 THEN 30 ELSE 5 END,
        (1 + ((p - 1001) % 300)) % 5 IN (1, 2, 3),
        'enabled'
   FROM generate_series(1001, 3000) AS p

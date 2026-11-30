@@ -50,16 +50,21 @@ docker ps --filter name=cdcim-pg --format '  {{.Names}}  {{.Status}}' || true
 [ -f deploy/initdb/03-seed-meta.sql ] || fail "缺 deploy/initdb/03-seed-meta.sql" "nosql"
 
 step "1 灌入台账（幂等）"
-(
-  cd deploy
-  if ! docker compose exec -T pg psql -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 \
-        < initdb/03-seed-meta.sql; then
-    printf '\n  socket 认证失败，改用 TCP 重试\n'
-    docker compose exec -T -e PGPASSWORD="$PG_PASSWORD" pg \
-      psql -h 127.0.0.1 -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 \
-      < initdb/03-seed-meta.sql
+SEED_OUT="$( cd deploy && docker compose exec -T pg psql -U "$PG_USER" -d "$PG_DB" \
+              -v ON_ERROR_STOP=1 < initdb/03-seed-meta.sql 2>&1 )" && SEED_RC=0 || SEED_RC=$?
+printf '%s\n' "$SEED_OUT"
+if [ "$SEED_RC" -ne 0 ]; then
+  # 只有真的是认证问题才回落 TCP；约束/语法错误重跑一遍毫无意义
+  # （上一版把所有非零退出都当认证失败，同一个文件被执行了两次）
+  if printf '%s' "$SEED_OUT" | grep -qiE 'authentication failed|no password supplied|peer authentication|password authentication'; then
+    printf '\n  socket 认证受限，改用 TCP 重试\n'
+    ( cd deploy && docker compose exec -T -e PGPASSWORD="$PG_PASSWORD" pg \
+        psql -h 127.0.0.1 -U "$PG_USER" -d "$PG_DB" -v ON_ERROR_STOP=1 \
+        < initdb/03-seed-meta.sql ) || fail "TCP 方式写入 PG 仍失败" "seed"
+  else
+    fail "写入 PG 失败（上面是 psql 原始报错，不是认证问题）" "seed"
   fi
-) || fail "写入 PG 失败（看上面的 psql 报错）" "seed"
+fi
 
 step "2 核对行数"
 (
