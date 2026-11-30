@@ -39,7 +39,6 @@ import math
 import random
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
@@ -50,7 +49,9 @@ from cdcim_shared.contracts import TelemetrySample
 from cdcim_shared.health import serve_with_health
 from cdcim_shared.logging import configure_logging, get_logger, new_trace_id, trace_scope
 from cdcim_shared.timeutil import to_iso_ms, to_millis, utc_now
+from cdcim_shared.meta_snapshot import DeviceTags, MetaSnapshot, safe_device_type
 from cdcim_shared.topics import ConsumerGroup, EventType, Topic
+from meta_consumer import MetaConsumer, MetaLoader
 from window import TumblingWindowAggregator, WindowResult
 
 SERVICE = "stream-compute"
@@ -73,37 +74,6 @@ QUALITY_CODES = {"good": 0, "uncertain": 1, "bad": 2, "stale": 3}
 TS_SOURCE_CODES = {"device": 0, "gateway": 1, "replay": 2, "manual": 3}
 
 log = get_logger(__name__)
-
-
-@dataclass(frozen=True)
-class DeviceTags:
-    """``st_metric`` 的 5 个 TAG。P4 只有 ``device_id`` 是真实值。"""
-
-    device_id: int
-    room_id: int = 0
-    rack_id: int = 0
-    device_type: str = "unknown"
-    critical_flag: int = 0
-
-    def as_sql(self) -> str:
-        """TAG 字面量。``device_type`` 由固定字母表校验，SQL 内不拼接任何外部原文。"""
-        alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_"
-        safe_type = "".join(ch for ch in self.device_type if ch in alphabet)[:24]
-        return (
-            f"{int(self.device_id)}, {int(self.room_id)}, {int(self.rack_id)}, "
-            f"'{safe_type or 'unknown'}', {1 if self.critical_flag else 0}"
-        )
-
-
-class MetaSnapshot:
-    """设备 TAG 的来源。P5 替换点：由 ``cg-meta`` 消费 ``meta.change`` 维护内存快照。
-
-    P4 用占位值（``room_id=0``、``device_type='unknown'``）保证 DDL 合法且可写入；
-    这些占位值**不参与任何查询过滤**，因此不会污染结果，只是让"设备归属"这一列暂时缺省。
-    """
-
-    def tags_for(self, device_id: int) -> DeviceTags:
-        return DeviceTags(device_id=device_id)
 
 
 class TDengineWriter:
@@ -144,7 +114,8 @@ class TDengineWriter:
         )
         self._known_subtables.add(point_id)
 
-    def insert_samples(self, rows: list[TelemetrySample], tags_by_device: dict[int, DeviceTags]) -> int:
+    def insert_samples(self, rows: list[TelemetrySample],
+                       tags_by_point: dict[int, DeviceTags]) -> int:
         """按测点分组后合并成「一条 INSERT 写多表」，把 N 次 HTTP 往返压到 N/100。"""
         by_point: dict[int, list[TelemetrySample]] = {}
         for sample in rows:
@@ -156,7 +127,7 @@ class TDengineWriter:
         # 子表不存在时由该语句自动创建，热路径因此不再单独 CREATE（省一半往返）。
         parts: list[str] = []
         for point_id, samples in by_point.items():
-            tags = tags_by_device.get(samples[0].device_id) or DeviceTags(samples[0].device_id)
+            tags = tags_by_point.get(point_id) or DeviceTags(samples[0].device_id)
             values = ",".join(_sample_values(s) for s in samples)
             parts.append(
                 f"{db}.m_{point_id} USING {db}.st_metric TAGS ({tags.as_sql()}) VALUES {values}"
@@ -173,7 +144,11 @@ class TDengineWriter:
         parts: list[str] = []
         for result in results:
             agg = result.agg
-            tags = f"{result.device_id}, 0, 'unknown', 'unknown'"
+            # 1m 表 4 个 TAG：device_id / room_id / device_type / point_type。
+            # 前三个来自快照，point_type 暂留 unknown（P6 随 point_def 的 point_type 一并接入）
+            dtags = self._meta.tags_for(result.device_id)
+            tags = (f"{result.device_id}, {dtags.room_id}, "
+                    f"'{safe_device_type(dtags.device_type)}', 'unknown'")
             values = (
                 f"({result.window_start_ms}, {result.point_id}, "
                 f"{_num(agg.val_avg)}, {_num(agg.val_max)}, {_num(agg.val_min)}, "
@@ -233,6 +208,11 @@ class StreamWorker:
         self._writer = writer
         self._windows = TumblingWindowAggregator(settings.window_size_s)
         self._meta = MetaSnapshot()
+        # T1.2/T1.3：快照由 meta.change 驱动。自订阅而非引入独立 meta 服务，
+        # 理由见 meta_consumer.py 顶部（契约 §3.8 本就是各服务各消费）。
+        self._meta_consumer = MetaConsumer(
+            settings, self._meta, MetaLoader(settings.pg_dsn), settings.pg_dsn
+        )
         self._consumer: AIOKafkaConsumer | None = None
         self._producer: AIOKafkaProducer | None = None
         self._stop = asyncio.Event()
@@ -258,6 +238,7 @@ class StreamWorker:
             "replay_consumed": 0,
             "replay_written": 0,
             "replay_error": 0,
+            "meta_miss": 0,
         }
 
     # ------------------------------------------------------------------ 生命周期
@@ -288,6 +269,7 @@ class StreamWorker:
             await self._consumer.stop()
         if self._replay_consumer is not None:
             await self._replay_consumer.stop()
+        await self._meta_consumer.stop()
         if self._producer is not None:
             await self._producer.stop()
 
@@ -296,6 +278,9 @@ class StreamWorker:
     async def run(self, *, once: bool = False, once_timeout_s: float = 10.0) -> int:
         await self.start()
         assert self._consumer is not None
+        # 必须先装载快照再消费：否则首批样本会用占位 TAG 建子表
+        await self._meta_consumer.load_initial()
+        await self._meta_consumer.start()
         try:
             if once:
                 return await self._run_once(once_timeout_s)
@@ -304,15 +289,17 @@ class StreamWorker:
                 asyncio.create_task(self._replay_loop(), name="replay-consume")
                 if self._settings.replay_consumer_enabled else None
             )
+            meta_task = asyncio.create_task(self._meta_consumer.run(), name="meta-consume")
             try:
                 while not self._stop.is_set():
                     await self._consume_cycle()
             finally:
                 ticker.cancel()
+                meta_task.cancel()
                 if replay_task is not None:
                     replay_task.cancel()
                 await asyncio.gather(
-                    *[t for t in (ticker, replay_task) if t is not None],
+                    *[t for t in (ticker, replay_task, meta_task) if t is not None],
                     return_exceptions=True,
                 )
             return 0
@@ -463,9 +450,11 @@ class StreamWorker:
         且它们所属的窗口在断连前就已关闭，重开会让在线窗口乱序关闭。
         1 分钟粒度的补算留给「由 raw 重算」的离线任务，不放宽水位线。
         """
-        tags_by_device = {s.device_id: self._meta.tags_for(s.device_id) for s in batch}
+        # TAG 按测点取：room_id/rack_id/device_type 是设备级，critical_flag 是测点级
+        tags_by_point = {s.point_id: self._meta.tags_for(s.device_id, s.point_id) for s in batch}
+        self.counters["meta_miss"] = self._meta.miss_count
         written = await self._with_retry(
-            "insert_samples", lambda: self._writer.insert_samples(batch, tags_by_device)
+            "insert_samples", lambda: self._writer.insert_samples(batch, tags_by_point)
         )
         if written is None:
             await self._on_write_failure(batch, aggregate=aggregate)

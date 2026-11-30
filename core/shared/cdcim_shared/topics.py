@@ -92,6 +92,9 @@ class ConsumerGroup:
 
     COMPUTE: Final[str] = "cg-compute"
     COMPUTE_REPLAY: Final[str] = "cg-compute-replay"
+    #: 契约 §3.8「cg-meta（采集/流计算/告警/API 各一）」——各服务各持一个组，
+    #: 互不争抢位点；stream 只关心自己的快照，不替别人消费。
+    META_STREAM: Final[str] = "cg-meta-stream"
     ALARM: Final[str] = "cg-alarm"
     QUALITY: Final[str] = "cg-quality"
     API: Final[str] = "cg-api"
