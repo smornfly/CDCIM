@@ -93,11 +93,10 @@ class MetaConsumer:
     """``meta.change`` 消费者：版本去重 + 缺口标记 + 去抖重载。"""
 
     def __init__(self, settings: Settings, snapshot: MetaSnapshot,
-                 loader: MetaLoader, pg_dsn: str) -> None:
+                 loader: MetaLoader) -> None:
         self._settings = settings
         self._snapshot = snapshot
         self._loader = loader
-        self._pg_dsn = pg_dsn
         self._consumer: AIOKafkaConsumer | None = None
         self._stop = asyncio.Event()
         self._reload_due = asyncio.Event()
@@ -115,7 +114,9 @@ class MetaConsumer:
         try:
             tags, critical = await self._loader.load()
         except Exception as exc:  # noqa: BLE001 - 台账不可用不得阻断数据链路
+            # 带上异常文本：只记类型会把「方法没加括号」这类低级错误藏起来
             log.warning("meta_initial_load_failed", error=type(exc).__name__,
+                        detail=str(exc)[:200],
                         msg="snapshot empty; samples will be written with device_id only")
             return False
         self._snapshot.replace(device_tags=tags, point_critical=critical,

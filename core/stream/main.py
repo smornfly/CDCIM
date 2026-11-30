@@ -210,8 +210,9 @@ class StreamWorker:
         self._meta = MetaSnapshot()
         # T1.2/T1.3：快照由 meta.change 驱动。自订阅而非引入独立 meta 服务，
         # 理由见 meta_consumer.py 顶部（契约 §3.8 本就是各服务各消费）。
+        # pg_dsn 是方法而非属性（返回值含密码，故意不做成属性以免被随手打印）
         self._meta_consumer = MetaConsumer(
-            settings, self._meta, MetaLoader(settings.pg_dsn), settings.pg_dsn
+            settings, self._meta, MetaLoader(settings.pg_dsn())
         )
         self._consumer: AIOKafkaConsumer | None = None
         self._producer: AIOKafkaProducer | None = None
