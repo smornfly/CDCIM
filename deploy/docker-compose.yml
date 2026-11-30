@@ -300,6 +300,14 @@ services:
     restart: unless-stopped
     mem_limit: 640m
     cpus: 1.5
+    # TDengine 启动时默认 maxShellConns=50000，每个 vnode 还要额外打开一批句柄。
+    # 容器默认 nofile=1024，会让 taosd 在初始化 mnode/dnode 阶段**静默退出**——
+    # 日志只打到配置 dump 就断，6030 不监听，而容器因 PID 1 是 entrypoint 仍显示 Up，
+    # 健康检查恒失败、REST 返回 code=11，表现为「假健康」。2026-11-30 实测踩到。
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
     deploy:
       resources:
         limits:
