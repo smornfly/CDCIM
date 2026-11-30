@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
 # ============================================================
-# TDengine 重启验证（不动数据卷）——验证 nofile 修复是否生效
+# 数据栈恢复（保卷，不动数据）—— tsdb 起来之后的收尾流水线
 #
 #   bash deploy/retry-tsdb.sh
 #
-# 依据（2026-11-30 诊断）：
-#   容器内 ulimit -n = 1024，而 TDengine 默认 maxShellConns=50000。
-#   前台手动跑 taosd 能跑满 15 s（退出码 124），但由 entrypoint 拉起时
-#   打完配置 dump 就静默退出，6030 不监听、容器仍 Up（假健康）。
-#   已在 docker-compose.yml 给 tsdb 加 ulimits.nofile=65535。
+# 背景：2026-11-30 的故障根因是 tsdb 的 nofile=1024 导致 taosd 静默退出，
+# 已在 docker-compose.yml 改为 ulimits.nofile=65535，taosd 已正常监听。
 #
-# 流程：重建 tsdb（保卷）→ 等 6030 + REST 双确认 → 拉起其余 → 等 readyz
-#       → verify.sh quick → verify.sh full 300 灌回数据
+# 本脚本只做「确认 tsdb 在服务 → 交给 verify.sh 完成剩余一切」。
+# 刻意不再自己起容器、不再自己等 readyz —— 原因见下。
+#
+# 为什么不能先等 readyz：
+#   /readyz 用 .env 里的口令查 TDengine，而数据卷重建后 root 口令回到镜像
+#   默认值（taosdata），要等 verify.sh 第 5 步的 `ALTER USER` 才同步。
+#   所以「先 up -d → 等 readyz」必然 180 s 超时失败（2026-11-30 已踩一次）。
+#   正确顺序是：先 verify.sh quick（建库 + 同步口令 + 冒烟），readyz 自然变绿。
 #
 # 日志：deploy/logs/retry-tsdb-latest.log
 # ============================================================
 set -Eeuo pipefail
 
 cd "$(dirname "$0")/.."
+REPO="$(pwd)"
 LOG_DIR="${CDCIM_LOG_DIR:-deploy/logs}"
 mkdir -p "$LOG_DIR"
 LOG_DIR="$(cd "$LOG_DIR" && pwd)"
@@ -43,77 +47,59 @@ trap finish_log EXIT
 step() { printf '\n===== %s =====\n' "$1"; }
 fail() { printf '\n[FAIL] %s\n' "$1" >&2; SUMMARY="step=failed:$2"; exit 1; }
 
-TD_PORT="$(grep -E '^PORT_TDENGINE=' deploy/.env 2>/dev/null | cut -d= -f2 || true)"; TD_PORT="${TD_PORT:-6030}"
-TD_REST="$(grep -E '^PORT_TDENGINE_REST=' deploy/.env 2>/dev/null | cut -d= -f2 || true)"; TD_REST="${TD_REST:-6041}"
+TD_REST="$(grep -E '^PORT_TDENGINE_REST=' deploy/.env 2>/dev/null | cut -d= -f2 || true)"
+TD_REST="${TD_REST:-6041}"
 TD_PASS="$(grep -E '^TDENGINE_PASSWORD=' deploy/.env 2>/dev/null | cut -d= -f2 || true)"
 
-port_ok() {
-  # 容器镜像里没有 ss，只有 netstat —— 只用 ss 会恒为假，导致「明明起来了却判未就绪」
-  docker exec cdcim-tsdb sh -c "ss -lnt 2>/dev/null | grep -q ':${TD_PORT} '" 2>/dev/null \
-    || docker exec cdcim-tsdb sh -c "netstat -lnt 2>/dev/null | grep -q ':${TD_PORT} '" 2>/dev/null
-}
-
-# taosd 有应答就算通：code=0 是正常，code=855 是口令尚未同步（verify.sh 第 5 步会 ALTER USER），
-# 两者都证明 taosd 已经在服务端口上工作。
-rest_ok() {
+# taosd 是否在应答：code=0（口令已同步）与 code=855（口令未同步）都算通。
+# 不查端口 —— 这个镜像里没有 ss，只有 netstat，按端口判会误判（已踩过）。
+td_answering() {
   local body
-  body="$(curl -sS -m 5 -u "root:${TD_PASS}" -d 'SELECT 1' "http://127.0.0.1:${TD_REST}/rest/sql" 2>/dev/null || true)"
+  body="$(curl -sS -m 6 -u "root:${TD_PASS}" -d 'SELECT 1' \
+          "http://127.0.0.1:${TD_REST}/rest/sql" 2>/dev/null || true)"
   printf '%s' "$body" | grep -qE '"code":(0|855)'
 }
 
-step "0 tsdb 状态确认（已在服务则不重建）"
-if port_ok && rest_ok; then
-  printf '  [跳过] tsdb 已在服务，无需重建\n'
+step "0 确认 TDengine 在服务"
+if td_answering; then
+  printf '  [OK] REST 有应答（口令未同步也属正常，verify.sh 第 5 步会同步）\n'
 else
-  ( cd deploy && docker compose up -d --no-deps --force-recreate tsdb ) || fail "重建 tsdb 失败（compose 文件可能写错）" "up"
-  sleep 5
+  printf '  未应答，尝试重建 tsdb（保卷）...\n'
+  ( cd deploy && docker compose up -d --no-deps --force-recreate tsdb ) || fail "起 tsdb 失败" "up"
+  deadline=$(( $(date +%s) + 180 )); ok=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if td_answering; then ok=1; break; fi
+    sleep 5
+  done
+  if [ "$ok" -ne 1 ]; then
+    printf '  --- 容器状态 ---\n'; docker ps -a --filter name=cdcim-tsdb --format '    {{.Status}}' || true
+    printf '  --- 进程 ---\n'
+    docker exec cdcim-tsdb sh -c 'ps -ef | grep -E "[t]aosd|[t]aosadapter" || echo "    （无 taosd）"' 2>/dev/null || true
+    printf '  --- 日志尾部 ---\n'; docker logs --tail 30 cdcim-tsdb 2>&1 | sed 's/^/    /' || true
+    fail "tsdb 重建后仍无应答，先看上面日志（不要再删卷，数据不是病根）" "down"
+  fi
+  printf '  [OK] REST 已应答\n'
 fi
-printf '  容器内 nofile = '
-docker exec cdcim-tsdb sh -c 'ulimit -n' 2>/dev/null || printf '（读不到）\n'
 
-step "1 等 ${TD_PORT} 端口 + REST 应答（最长 240 s）"
-deadline=$(( $(date +%s) + 240 )); ok=0
-while [ "$(date +%s)" -lt "$deadline" ]; do
-  if port_ok && rest_ok; then ok=1; break; fi
-  sleep 5
-done
-
-if [ "$ok" -ne 1 ]; then
-  printf '  [诊断] 未就绪。容器状态与日志：\n'
-  docker ps -a --filter name=cdcim-tsdb --format '    {{.Status}}' || true
-  printf '  进程：\n'
-  docker exec cdcim-tsdb sh -c 'ps -ef | grep -E "[t]aosd|[t]aosadapter" || echo "    （无 taosd）"' 2>/dev/null || true
-  printf '  日志前 30 行：\n'
-  docker logs cdcim-tsdb 2>&1 | head -30 | sed 's/^/    /' || true
-  printf '  日志后 20 行：\n'
-  docker logs --tail 20 cdcim-tsdb 2>&1 | sed 's/^/    /' || true
-  fail "nofile 修正后 taosd 仍未监听 ${TD_PORT}，看上面日志" "notready"
-fi
-printf '  [OK] %s 监听中，REST 有应答\n' "$TD_PORT"
-
-step "2 拉起其余容器"
-( cd deploy && docker compose up -d ) || fail "拉起其余容器失败" "updeps"
-
-step "3 等 readyz（最长 180 s）"
-deadline=$(( $(date +%s) + 180 )); n=0
-while [ "$(date +%s)" -lt "$deadline" ]; do
-  body="$(curl -sS -m 8 http://127.0.0.1:8080/readyz 2>&1 || true)"
-  if printf '%s' "$body" | grep -q '"ready":true'; then printf '  %s\n' "$body"; break; fi
-  n=$(( n + 1 ))
-  if [ $(( n % 3 )) -eq 0 ]; then printf '  [%s] readyz：%s\n' "$(date +%H:%M:%S)" "${body:0:160}"; fi
-  sleep 10
-done
-curl -sS -m 8 http://127.0.0.1:8080/readyz 2>/dev/null | grep -q '"ready":true' \
-  || { docker logs --tail 30 cdcim-api 2>&1 | sed 's/^/    /' || true; fail "readyz 未就绪" "readyz"; }
-
-step "4 重建库表并冒烟（verify.sh quick，约 3 分钟）"
+step "1 verify.sh quick（建容器 → 等健康 → 建库建表建主题 → 同步口令 → 冒烟）"
+printf '  这一步约 3~8 分钟，包含 root 口令 ALTER 与 4 库 4 超级表初始化。\n'
 bash deploy/verify.sh quick || fail "verify.sh quick 未通过，见 deploy/logs/verify-latest.log" "quick"
 grep -m1 '^\[SUMMARY\] mode=' "$LOG_DIR/verify-latest.log" | sed 's/^/  /' || true
 
-step "5 灌回数据（verify.sh full 300，约 10 分钟）"
+step "2 复核 readyz（此时口令已同步，应 ready=true）"
+body="$(curl -sS -m 10 http://127.0.0.1:8080/readyz 2>&1 || true)"
+printf '  %s\n' "${body:0:200}"
+printf '%s' "$body" | grep -q '"ready":true' || {
+  printf '  [诊断] api 日志尾部：\n'
+  docker logs --tail 30 cdcim-api 2>&1 | sed 's/^/    /' || true
+  fail "readyz 未就绪" "readyz"
+}
+
+step "3 verify.sh full 300（灌回约 4 万条，约 10 分钟）"
 bash deploy/verify.sh full 300 || fail "full 300 未通过（数据已写，判据未过，见 verify 日志）" "full300"
 grep -m1 '^\[SUMMARY\] mode=' "$LOG_DIR/verify-latest.log" | sed 's/^/  /' || true
 
+step "4 收尾"
 SUMMARY="step=done"
-printf '\n[OK] 栈已恢复。再跑一次 DDL 探针确认能改标签：\n'
+printf '[OK] 数据栈已恢复。下一步验证 TAG 能力：\n'
 printf '     python scripts/probe_tdengine_ddl.py\n'
