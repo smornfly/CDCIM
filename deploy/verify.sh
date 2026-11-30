@@ -139,10 +139,25 @@ ts_exec() {
   # 输出为空或含认证失败特征，都退回带口令的连接（口令格式不同版本措辞不同，故按特征匹配）
   if [ -z "$out" ] || printf '%s' "$out" \
        | grep -qiE 'authentication failure|invalid password|failed to connect|unable to establish'; then
-    docker exec cdcim-tsdb taos -h cdcim-tsdb -u root -p"${TD_PASSWORD}" -s "$sql" 2>&1 || true
-  else
-    printf '%s\n' "$out"
+    out="$(docker exec cdcim-tsdb taos -h cdcim-tsdb -u root -p"${TD_PASSWORD}" -s "$sql" 2>&1 || true)"
   fi
+  # 必须滤掉 CLI 的横幅与语句回显。回显形如 `taos> SHOW dcim_1m.stables`，
+  # 里面带着库名表名，`grep st_metric` 会永远命中——于是"库是空的"被误判成
+  # "表存在"（2026-11-30 实测：跳过建表后紧接着报 dcim_1m 缺表，自相矛盾）。
+  printf '%s\n' "$out" \
+    | grep -vE '^taos>|^Welcome to the TDengine|^Copyright \(c\)' || true
+}
+
+# REST 探针：不经 CLI，输出干净、耗时 20 ms 级。口令先用 .env，失败再试镜像默认
+# （全新数据卷上 root 还是 taosdata，ALTER USER 之前只能用它）。
+td_rest() {
+  local sql="$1" body
+  body="$(curl -sS -m 20 -u "root:${TD_PASSWORD}" -d "$sql" \
+          "http://127.0.0.1:${TD_REST_PORT}/rest/sql" 2>/dev/null || true)"
+  printf '%s' "$body" | grep -q '"code":0' && { printf '%s\n' "$body"; return 0; }
+  body="$(curl -sS -m 20 -u "root:taosdata" -d "$sql" \
+          "http://127.0.0.1:${TD_REST_PORT}/rest/sql" 2>/dev/null || true)"
+  printf '%s\n' "$body"
 }
 
 # taos 3.3 CLI 在 stdin 非 TTY 时只打印横幅不执行 SQL，必须用 -s 显式传入；
@@ -214,8 +229,9 @@ rm -f "$STMT_FILE"
 fi   # DDL_NEEDED
 # 4 库 4 超级表逐个点名核对：只数 "Create OK" 会被跳过的语句骗过去
 for db in dcim dcim_1m dcim_5m dcim_1h; do
-  ts_exec "SHOW ${db}.stables" | grep -q 'st_metric' \
-    || fail "${db} 缺超级表 st_metric*：初始化 SQL 未完整执行"
+  STABLE_OUT="$(td_rest "SHOW ${db}.stables")"
+  printf '%s' "$STABLE_OUT" | grep -q '"st_metric' \
+    || fail "${db} 缺超级表 st_metric*。实际返回：$(printf '%s' "$STABLE_OUT" | head -c 200)"
 done
 printf '[OK] 4 库与 4 张超级表齐全\n'
 
