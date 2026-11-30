@@ -66,11 +66,19 @@ print(f'{row[2]},{row[3]},{row[4]},{row[5]}' if row else '')
 }
 
 step "0 预检：stream 是否已带 meta 快照"
-if docker logs --tail 400 cdcim-stream 2>&1 | grep -q 'meta_snapshot_loaded'; then
-  docker logs --tail 400 cdcim-stream 2>&1 | grep 'meta_snapshot_loaded' | tail -1 | sed 's/^/  /'
+STREAM_LOG="$(docker logs --tail 600 cdcim-stream 2>&1 || true)"
+if printf '%s' "$STREAM_LOG" | grep -q 'meta_snapshot_loaded'; then
+  printf '%s' "$STREAM_LOG" | grep 'meta_snapshot_loaded' | tail -1 | sed 's/^/  /'
+elif printf '%s' "$STREAM_LOG" | grep -q 'meta_initial_load_failed'; then
+  # 快照装载失败不等于镜像没重建——把真实原因打出来，别让人再猜一次
+  printf '%s' "$STREAM_LOG" | grep 'meta_initial_load_failed' | tail -1 | sed 's/^/  /'
+  printf '[FAIL] 快照装载失败（上面一行是原因）——常见于镜像缺 asyncpg 或 PG 连不上。\n' >&2
+  SUMMARY="step=failed:load"
+  exit 2
 else
-  printf '[FAIL] 运行中的 stream 没有 meta_snapshot_loaded —— 镜像没重建。\n' >&2
-  printf '       先执行：bash deploy/verify.sh quick\n' >&2
+  printf '[FAIL] stream 日志里既没有 meta_snapshot_loaded 也没有 meta_initial_load_failed。\n' >&2
+  printf '       要么镜像没重建（bash deploy/verify.sh quick），要么 stream 没起来。\n' >&2
+  SUMMARY="step=failed:noimage"
   exit 2
 fi
 curl -sS -m 5 http://127.0.0.1:8080/readyz | grep -q '"ready":true' || fail "readyz 未就绪" "readyz"

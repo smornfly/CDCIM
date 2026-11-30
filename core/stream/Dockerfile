@@ -14,7 +14,9 @@ RUN pip install --prefix=/install \
         "pydantic-settings>=2.2" \
         "structlog>=24.1" \
         "cramjam>=2.8" \
-        "orjson>=3.9"
+        "orjson>=3.9" \
+        # T1.2 元数据快照启动时从 PG 全量装载（消费方只读，不写库）
+        "asyncpg>=0.29"
 
 FROM python:3.11-slim AS runtime
 

@@ -230,6 +230,13 @@ services:
       CDCIM_TDENGINE_USER: ${TDENGINE_USER:-root}
       CDCIM_TDENGINE_PASSWORD: ${TDENGINE_PASSWORD}
       CDCIM_TDENGINE_DATABASE: dcim
+      # T1.2 快照来源。注意容器内的 127.0.0.1 是容器自身，
+      # 不显式指向 cdcim-pg 会连不到库（与 api 服务同一组参数）。
+      CDCIM_PG_HOST: cdcim-pg
+      CDCIM_PG_PORT: 5432
+      CDCIM_PG_DATABASE: ${PG_DB:-cdcim}
+      CDCIM_PG_USER: ${PG_USER:-cdcim}
+      CDCIM_PG_PASSWORD: ${PG_PASSWORD}
       CDCIM_REDIS_URL: redis://:${REDIS_PASSWORD}@cdcim-cache:6379/0
       CDCIM_WINDOW_SIZE_S: ${WINDOW_SIZE_S:-60}
       CDCIM_WATERMARK_DELAY_S: ${WATERMARK_LAG_S:-60}
