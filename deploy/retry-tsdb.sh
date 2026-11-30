@@ -102,11 +102,23 @@ stack_initialized() {
   printf '%s' "$body" | grep -q '"code":0' && printf '%s' "$body" | grep -q 'st_metric'
 }
 
+# SHOW DNODES 必须带口令回退：quick 之后 root 口令已 ALTER 成 .env 取值，
+# 无口令连接会 Authentication failure，导致永远判不出 ready（已踩两次）。
+dnode_status() {
+  local out
+  out="$(docker exec cdcim-tsdb taos -h cdcim-tsdb -s "SHOW DNODES" 2>&1 || true)"
+  case "$out" in
+    *"Authentication failure"*|*"failed to connect"*|"")
+      out="$(docker exec cdcim-tsdb taos -h cdcim-tsdb -u root -p"${TD_PASS}" -s "SHOW DNODES" 2>&1 || true)" ;;
+  esac
+  printf '%s' "$out"
+}
+
 step "0.6 等 dnode ready（最长 240 s）"
 DNODE_OUT=""
 deadline=$(( $(date +%s) + 240 )); d_ok=0
 while [ "$(date +%s)" -lt "$deadline" ]; do
-  DNODE_OUT="$(docker exec cdcim-tsdb taos -h cdcim-tsdb -s "SHOW DNODES" 2>&1 || true)"
+  DNODE_OUT="$(dnode_status)"
   if printf '%s' "$DNODE_OUT" | grep -qi 'ready'; then d_ok=1; break; fi
   sleep 5
 done
