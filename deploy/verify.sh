@@ -149,6 +149,19 @@ ts_exec() {
 # 但把整份多行 SQL 灌给单个 -s 时，注释里的分号会被当成语句边界，日志里出现
 # 一串 "Incomplete SQL statement"。故先拆成单条语句（去行注释）再逐条执行，
 # 并且逐条检查 "DB error" —— docker exec 的退出码对 SQL 报错恒为 0，不看输出等于没验。
+# 已初始化则整段跳过：CREATE STABLE 即使带 IF NOT EXISTS 也会访问 vgroup，
+# 而 vgroup 在 tsdb 重启后的恢复窗口里会短暂 "out of service"（实测 10 s 后报错），
+# 与「是否需要建表」无关。四个库都在就说明建过了，没必要再碰一次。
+DDL_NEEDED=1
+if ts_exec "SHOW dcim.stables"    | grep -q 'st_metric' \
+   && ts_exec "SHOW dcim_1m.stables" | grep -q 'st_metric' \
+   && ts_exec "SHOW dcim_5m.stables" | grep -q 'st_metric' \
+   && ts_exec "SHOW dcim_1h.stables" | grep -q 'st_metric'; then
+  DDL_NEEDED=0
+  printf '[OK] 4 库与超级表已存在，跳过建库建表\n'
+fi
+
+if [ "$DDL_NEEDED" -eq 1 ]; then
 # dnode 未 ready 就下发 DDL，CREATE DATABASE 会阻塞约 65 s 后返回
 # "some vnode/qnode/mnode(s) out of service" —— vgroup 要落在 dnode 上，
 # 而 SHOW DATABASES 能通只说明 mnode 在，不代表 dnode 可分配资源。
@@ -184,12 +197,21 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
 PY
 while IFS= read -r stmt; do
   OUT="$(ts_exec "$stmt")"
+  # vgroup 恢复期会短暂 out of service：重试 3 次（每次 10 s）再判失败
+  attempt=1
+  while printf '%s' "$OUT" | grep -q 'out of service' && [ "$attempt" -le 3 ]; do
+    printf '  [WARN] vgroup 暂不可用，10 s 后重试（%d/3）\n' "$attempt"
+    sleep 10
+    OUT="$(ts_exec "$stmt")"
+    attempt=$(( attempt + 1 ))
+  done
   if printf '%s' "$OUT" | grep -q 'DB error'; then
     printf '%s\n' "$OUT"
     fail "TDengine 初始化语句执行失败：${stmt:0:120}"
   fi
 done < "$STMT_FILE"
 rm -f "$STMT_FILE"
+fi   # DDL_NEEDED
 # 4 库 4 超级表逐个点名核对：只数 "Create OK" 会被跳过的语句骗过去
 for db in dcim dcim_1m dcim_5m dcim_1h; do
   ts_exec "SHOW ${db}.stables" | grep -q 'st_metric' \
