@@ -126,25 +126,6 @@ printf '[OK] 反向代理已重载\n'
 step 5 "初始化 topic 与时序库"
 printf '==> 初始化 Redpanda 主题（13 个）\n'
 docker compose exec -T broker sh -s < redpanda/bootstrap.sh
-# dnode 未 ready 就下发 DDL，CREATE DATABASE 会阻塞约 65 s 后返回
-# "some vnode/qnode/mnode(s) out of service" —— vgroup 要落在 dnode 上，
-# 而 SHOW DATABASES 能通只说明 mnode 在，不代表 dnode 可分配资源。
-# 2026-11-30 首次初始化踩到，故在建库前显式等 dnode ready。
-printf '==> 等待 dnode ready\n'
-DNODE_OUT=""
-deadline=$(( $(date +%s) + 180 ))
-while [ "$(date +%s)" -lt "$deadline" ]; do
-  DNODE_OUT="$(docker exec cdcim-tsdb taos -h cdcim-tsdb -s "SHOW DNODES" 2>&1 || true)"
-  if printf '%s' "$DNODE_OUT" | grep -qi 'ready'; then
-    printf '[OK] dnode ready\n'
-    break
-  fi
-  sleep 5
-done
-printf '%s' "$DNODE_OUT" | grep -qi 'ready' || \
-  fail "dnode 180 s 内未进入 ready，CREATE DATABASE 必然失败。当前 SHOW DNODES：
-$(printf '%s' "$DNODE_OUT" | tail -5)"
-
 printf '==> 初始化 TDengine 4 库与超级表\n'
 TD_PASSWORD="$(grep -E '^TDENGINE_PASSWORD=' .env | head -1 | cut -d= -f2)"
 TD_REST_PORT="$(grep -E '^PORT_TDENGINE_REST=' .env | head -1 | cut -d= -f2)"
@@ -168,6 +149,26 @@ ts_exec() {
 # 但把整份多行 SQL 灌给单个 -s 时，注释里的分号会被当成语句边界，日志里出现
 # 一串 "Incomplete SQL statement"。故先拆成单条语句（去行注释）再逐条执行，
 # 并且逐条检查 "DB error" —— docker exec 的退出码对 SQL 报错恒为 0，不看输出等于没验。
+# dnode 未 ready 就下发 DDL，CREATE DATABASE 会阻塞约 65 s 后返回
+# "some vnode/qnode/mnode(s) out of service" —— vgroup 要落在 dnode 上，
+# 而 SHOW DATABASES 能通只说明 mnode 在，不代表 dnode 可分配资源。
+# 注意：必须用 ts_exec（带口令回退），否则第二次运行（口令已 ALTER 过）
+# 会因 Authentication failure 永远等不到 ready —— 2026-11-30 踩过。
+printf '==> 等待 dnode ready\n'
+DNODE_OUT=""
+deadline=$(( $(date +%s) + 180 ))
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  DNODE_OUT="$(ts_exec "SHOW DNODES")"
+  if printf '%s' "$DNODE_OUT" | grep -qi 'ready'; then
+    printf '[OK] dnode ready\n'
+    break
+  fi
+  sleep 5
+done
+printf '%s' "$DNODE_OUT" | grep -qi 'ready' || \
+  fail "dnode 180 s 内未进入 ready，CREATE DATABASE 必然失败。当前 SHOW DNODES：
+$(printf '%s' "$DNODE_OUT" | tail -5)"
+
 STMT_FILE="$(mktemp)"
 "$PY" - "$STMT_FILE" <<'PY'
 import re

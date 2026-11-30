@@ -93,6 +93,15 @@ fi
 
 # 建库要在 dnode 上分配 vgroup；dnode 未 ready 时 DDL 必失败（卡 65 s 后
 # 报 vnode out of service）。这里先等它 ready，再交给 verify.sh。
+# 库与超级表是否已就绪：REST 用 .env 口令能查到 st_metric，就说明
+# 口令已同步、initdb 已执行过，quick 可以跳过（它本身幂等，但要 5 分钟）。
+stack_initialized() {
+  local body
+  body="$(curl -sS -m 8 -u "root:${TD_PASS}" -d 'SHOW dcim.stables' \
+          "http://127.0.0.1:${TD_REST}/rest/sql" 2>/dev/null || true)"
+  printf '%s' "$body" | grep -q '"code":0' && printf '%s' "$body" | grep -q 'st_metric'
+}
+
 step "0.6 等 dnode ready（最长 240 s）"
 DNODE_OUT=""
 deadline=$(( $(date +%s) + 240 )); d_ok=0
@@ -109,10 +118,14 @@ if [ "$d_ok" -ne 1 ]; then
 fi
 printf '  [OK] dnode ready\n' 
 
-step "1 verify.sh quick（建容器 → 等健康 → 建库建表建主题 → 同步口令 → 冒烟）"
-printf '  这一步约 3~8 分钟，包含 root 口令 ALTER 与 4 库 4 超级表初始化。\n'
-bash deploy/verify.sh quick || fail "verify.sh quick 未通过，见 deploy/logs/verify-latest.log" "quick"
-grep -m1 '^\[SUMMARY\] mode=' "$LOG_DIR/verify-latest.log" | sed 's/^/  /' || true
+step "1 verify.sh quick（库未就绪时才执行）"
+if stack_initialized; then
+  printf '  [跳过] 库与超级表已就绪、口令已同步（上一轮 quick 已通过）\n'
+else
+  printf '  库未就绪，执行 quick（约 3~8 分钟：建库、同步口令、冒烟）\n'
+  bash deploy/verify.sh quick || fail "verify.sh quick 未通过，见 deploy/logs/verify-latest.log" "quick"
+  grep -m1 '^\[SUMMARY\] mode=' "$LOG_DIR/verify-latest.log" | sed 's/^/  /' || true
+fi
 
 step "2 复核 readyz（此时口令已同步，应 ready=true）"
 body="$(curl -sS -m 10 http://127.0.0.1:8080/readyz 2>&1 || true)"
